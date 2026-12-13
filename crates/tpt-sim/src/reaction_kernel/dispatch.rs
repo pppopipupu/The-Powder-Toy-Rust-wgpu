@@ -19,7 +19,7 @@ use super::shared::launch_grid;
 use crate::buffers::SimBuffers;
 
 /// Number of 16-byte (`4 x u32`) indirect-dispatch slots in `gpu_sim_dispatch`.
-pub const SIM_DISPATCH_SLOTS: usize = 56;
+pub const SIM_DISPATCH_SLOTS: usize = 59;
 /// Total `u32` words in `SimBuffers::gpu_sim_dispatch`.
 pub const SIM_DISPATCH_WORDS: usize = SIM_DISPATCH_SLOTS * 4;
 /// Words per slot in the constant LUT: `8` mask words + `1` grid-kind word.
@@ -27,7 +27,7 @@ pub const SIM_LUT_STRIDE: usize = 9;
 /// Total `u32` words in `SimBuffers::gpu_sim_dispatch_lut`.
 pub const SIM_LUT_WORDS: usize = SIM_DISPATCH_SLOTS * SIM_LUT_STRIDE;
 
-const SIM_SLOTS_U32: u32 = 56;
+const SIM_SLOTS_U32: u32 = 59;
 const SIM_LUT_STRIDE_U32: u32 = 9;
 const _: () = assert!(SIM_SLOTS_U32 as usize == SIM_DISPATCH_SLOTS);
 const _: () = assert!(SIM_LUT_STRIDE_U32 as usize == SIM_LUT_STRIDE);
@@ -93,6 +93,9 @@ pub(crate) const SIM_SLOT_SPEC_MERC_PIX: usize = 52;
 pub(crate) const SIM_SLOT_SPEC_PHOTON_SLOT: usize = 53;
 pub(crate) const SIM_SLOT_ELEC_THDR_PIX: usize = 54;
 pub(crate) const SIM_SLOT_COMB_EXPLOSIVE_PIX: usize = 55;
+pub(crate) const SIM_SLOT_GRAV_GRVT: usize = 56;
+pub(crate) const SIM_SLOT_GRAV_SOLID: usize = 57;
+pub(crate) const SIM_SLOT_ENERGY_ENTRY: usize = 58;
 
 /// Builds a 256-bit element mask (`8 x u32`) from a slice of element IDs.
 const fn mask_of(ids: &[u32]) -> [u32; 8] {
@@ -329,6 +332,21 @@ pub fn build_sim_dispatch_lut() -> [u32; SIM_LUT_WORDS] {
         SIM_SLOT_COMB_EXPLOSIVE_PIX,
         mask_of(&[PT_BOMB, PT_DEST, PT_BANG, PT_EMBR]),
         GRID_PIXELS,
+    );
+    write_row(&mut lut, SIM_SLOT_GRAV_GRVT, mask_of(&[PT_GRVT]), GRID_SLOTS);
+    write_row(
+        &mut lut,
+        SIM_SLOT_GRAV_SOLID,
+        mask_of(&[PT_GBMB, PT_GPMP]),
+        GRID_PIXELS,
+    );
+    write_row(
+        &mut lut,
+        SIM_SLOT_ENERGY_ENTRY,
+        mask_of(&[
+            PT_PHOT, PT_NEUT, PT_ELEC, PT_PROT, PT_BIZR, PT_BIZRG, PT_PRTO, PT_DRAY,
+        ]),
+        GRID_SLOTS,
     );
     lut
 }

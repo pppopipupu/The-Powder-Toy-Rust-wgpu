@@ -114,6 +114,9 @@ pub struct SimBuffers {
     pub host_walls_dirty: bool,
     /// Only the electrical wall state + masks changed (per-frame emap decay).
     pub host_wall_state_dirty: bool,
+    /// `true` when at least one cell in `wall_bmap` is non-zero; refreshed
+    /// whenever walls are uploaded so wall-free scenes skip wall/detect passes.
+    pub has_walls: bool,
     /// A kernel wrote device memory; the host shadow is stale until
     /// [`SimBuffers::sync_gpu_to_host`] runs.
     pub gpu_dirty: bool,
@@ -409,6 +412,8 @@ pub struct SimBuffers {
     /// One-word live-particle counter, reduced on the device by
     /// [`crate::live_count`] so the HUD never reads `part_ty` back.
     pub gpu_live_count: Handle,
+    /// Scratch output buffer for single-pixel HUD/tool probes (`20 x u32`).
+    pub gpu_probe_out: Handle,
     /// Rigid-crystal spawn requests written by the `BISM` reaction pass:
     /// `[write_seq, (x, y, radius, temp_bits) * CRYSTAL_REQUEST_CAP]`. The
     /// device never reads it back into the simulation; [`crate::crystal_spawn`]
@@ -437,6 +442,8 @@ pub struct SimBuffers {
     /// `GPU_CREATE_COUNT * CREATE_WORDS + 1` `u32` words (see
     /// `reaction_kernel::shared::request_create`).
     pub gpu_create_queue: Handle,
+    /// Indirect workgroup count `[ceil(min(count, cap)/256), 1, 1]` for `drain_gpu_creates`.
+    pub gpu_create_dispatch: Handle,
     /// Work list of the per-tick connected-component floods
     /// (`reaction_kernel::flood_component`), one pixel index per word. Each
     /// pixel is pushed at most once per flood, so `pixels` words are enough.

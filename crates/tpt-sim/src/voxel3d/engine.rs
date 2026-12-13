@@ -165,15 +165,16 @@ impl Voxel3dEngine {
     /// Clears the voxel arrays and masks, resets the air field, the rigid
     /// solver and the tick counter. User-triggered; never called per tick.
     pub fn reset(&mut self) {
+        let _ = self.client.flush();
         self.tick = 0;
         self.bufs.reset();
         self.air = AirState::new(self.client.clone());
         self.air.iterations = self.config.air_iterations;
         self.rigid = Rigid3dState::new(&self.client);
-        self.explosion_queue = self.client.empty(EXPLOSION_CAPACITY * EXPLOSION_STRIDE * 4);
-        self.explosion_count = count_handle(&self.client);
-        self.mask_list = self.client.empty(BRICK_COUNT * 4);
-        self.mask_count = count_handle(&self.client);
+        self.client
+            .write(&self.explosion_count, Bytes::from_elems(vec![0u32, 1, 1]));
+        self.client
+            .write(&self.mask_count, Bytes::from_elems(vec![0u32, 1, 1]));
     }
 
     /// Advances the world by one tick.
@@ -188,8 +189,7 @@ impl Voxel3dEngine {
         self.air.iterations = self.config.air_iterations;
 
         step::active::reset_counts(self);
-        step::active::snapshot(self);
-        step::active::compact(self);
+        step::active::snapshot_and_compact(self);
 
         if self.config.air_enabled {
             self.air
@@ -218,7 +218,6 @@ impl Voxel3dEngine {
         gravity::gather(self);
         step::movement::clear_claims(self);
         step::movement::claim(self);
-        step::movement::mark_bits(self);
         step::movement::commit(self);
         step::movement::clear_aux(self);
         step::blast::apply(self);
@@ -589,8 +588,7 @@ impl Voxel3dEngine {
         self.client
             .write(&self.bufs.brick_occupied, Bytes::from_elems(all_bricks));
         step::active::reset_counts(self);
-        step::active::snapshot(self);
-        step::active::compact(self);
+        step::active::snapshot_and_compact(self);
         step::active::compact_mask_list(self);
         step::mask::rebuild(self);
         // `snapshot` left `active_bits` at the provisional all-ones value.

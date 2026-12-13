@@ -1189,10 +1189,12 @@ pub fn step_movement_gpu(bufs: &mut SimBuffers, registry: &ElementRegistry, fram
     let mask_handle = bufs.gpu_photon_mask.clone();
 
     launch_air_deposit(&client, bufs, &dims, &lut_handle);
-    launch_detect_charge(&client, bufs, &dims);
-    launch_emap_gate(&client, bufs, &dims);
-    launch_emap_closure(&client, bufs, &dims);
-    launch_emap_endpoint_strip(&client, bufs, &dims);
+    if bufs.has_walls {
+        launch_detect_charge(&client, bufs, &dims);
+        launch_emap_gate(&client, bufs, &dims);
+        launch_emap_closure(&client, bufs, &dims);
+        launch_emap_endpoint_strip(&client, bufs, &dims);
+    }
     launch_clear_intents(&client, bufs, &dims);
     launch_velocity_intents(&client, bufs, &dims, &lut_handle, frame_seed);
     // `try_move` resolves `e == 2` pairs before `move` writes the position

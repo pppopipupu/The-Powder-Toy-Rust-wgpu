@@ -45,13 +45,11 @@ use super::super::gravity::NEWTON_SCALE;
 use super::{
     C_BRICK_COUNT, C_ELEM_FLAGS, C_ELEM_WORDS, C_FLAG_FIRE, C_FLAG_GAS, C_FLAG_LIQUID,
     C_FLAG_LOOSE, C_NONE, C_PT_NEUT, C_PT_PHOT, C_TY_MASK, C_WORLD_DIM, brick_bit, brick_of_index,
-    fabsf, hash_u32, mark_brick_bits, mark_leaf_coarse, mix_index, seed_i32, seed_u32,
+    fabsf, hash_u32, mark_brick_bits, mix_index, seed_i32, seed_u32,
 };
 
 /// Number of voxels along one brick edge.
 const BRICK: u32 = 8;
-/// Voxels in one brick.
-const BRICK_VOXELS: u32 = 512;
 /// Threads per brick: one per voxel.
 const CUBE_DIM: u32 = 8;
 /// Rank hash salt.
@@ -62,7 +60,6 @@ const ORDER_SALT: u32 = 0x9E37_79B1u32;
 const MAX_RANK: u32 = 127;
 
 const _: () = assert!(BRICK * 32u32 == C_WORLD_DIM);
-const _: () = assert!(BRICK_VOXELS == 512);
 const _: () = assert!(MAX_RANK < 0x80u32);
 
 /// Whether `brick` is in this tick's simulation set.
@@ -481,27 +478,16 @@ fn local_coords() -> (u32, u32, u32) {
     (UNIT_POS_X, UNIT_POS_Y, UNIT_POS_Z)
 }
 
-/// Clears the claim words of every simulated brick.
-///
-/// One thread per brick scans its 512 cells: claims are only ever written into
-/// this tick's simulation set or into currently empty bricks, so clearing the
-/// simulated bricks removes every claim the movement passes may read.
+/// Clears the claim words of every simulated brick (512 coalesced threads/brick).
 #[cube(launch_unchecked)]
 fn claim_clear_kernel(claim: &mut [Atomic<u32>], sim_list: &[u32]) {
     let brick = sim_list[CUBE_POS_X as usize];
-    let bx = brick & 31u32;
-    let bz = (brick >> 5u32) & 31u32;
-    let by = (brick >> 10u32) & 31u32;
-    for cell in 0..BRICK_VOXELS {
-        let lx = cell & 7u32;
-        let lz = (cell >> 3u32) & 7u32;
-        let ly = (cell >> 6u32) & 7u32;
-        let x = bx * BRICK + lx;
-        let y = by * BRICK + ly;
-        let z = bz * BRICK + lz;
-        let index = (y << 16u32) | (z << 8u32) | x;
-        claim[index as usize].store(0u32);
-    }
+    let (lx, ly, lz) = local_coords();
+    let x = (brick & 31u32) * BRICK + lx;
+    let y = ((brick >> 10u32) & 31u32) * BRICK + ly;
+    let z = ((brick >> 5u32) & 31u32) * BRICK + lz;
+    let index = (y << 16u32) | (z << 8u32) | x;
+    claim[index as usize].store(0u32);
 }
 
 /// Publishes one claim per loose mover.
@@ -547,57 +533,6 @@ fn claim_kernel(
                 claim[index as usize].store(C_VOID_KILL);
             } else if dest != C_NONE {
                 claim[dest as usize].fetch_max(move_key(tick, index));
-            }
-        }
-    }
-}
-
-/// Sets the leaf and coarse occupancy bits of every winning destination.
-///
-/// Runs before [`commit_kernel`] for the reason in the module docs: the
-/// destination derivation samples `voxel_a` for bricks outside the simulation
-/// set, and commit rewrites that array.
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn mark_bits_kernel(
-    voxel_a: &mut [u32],
-    voxel_b: &[u32],
-    sim_bits: &[u32],
-    sim_list: &[u32],
-    table: &[u32],
-    grav_fx: &[f32],
-    grav_fy: &[f32],
-    grav_fz: &[f32],
-    claim: &mut [Atomic<u32>],
-    leaf_masks: &mut [Atomic<u32>],
-    coarse_masks: &mut [Atomic<u32>],
-    tick: u32,
-    gx: f32,
-    gy: f32,
-    gz: f32,
-    edge_mode: u32,
-) {
-    let brick = sim_list[CUBE_POS_X as usize];
-    let (lx, ly, lz) = local_coords();
-    let x = (brick & 31u32) * BRICK + lx;
-    let y = ((brick >> 10u32) & 31u32) * BRICK + ly;
-    let z = ((brick >> 5u32) & 31u32) * BRICK + lz;
-    let index = (y << 16u32) | (z << 8u32) | x;
-
-    let word = voxel_b[index as usize];
-    let ty = word & C_TY_MASK;
-    if ty != 0u32 {
-        let flags = table[(ty as usize) * C_ELEM_WORDS + C_ELEM_FLAGS];
-        // See [`claim_kernel`]: energy voxels keep their own movement model.
-        if (flags & C_FLAG_LOOSE) != 0u32 && ty != C_PT_PHOT && ty != C_PT_NEUT {
-            let dest = choose_dest(
-                voxel_a, voxel_b, sim_bits, grav_fx, grav_fy, grav_fz, index, ty, flags, gx, gy,
-                gz, tick, edge_mode,
-            );
-            if dest != C_NONE && dest != C_VOID_KILL && dest != index {
-                if claim[dest as usize].fetch_max(0u32) == move_key(tick, index) {
-                    mark_leaf_coarse(leaf_masks, coarse_masks, dest);
-                }
             }
         }
     }
@@ -716,7 +651,7 @@ pub(crate) fn clear_claims(engine: &Voxel3dEngine) {
         claim_clear_kernel::launch_unchecked(
             &engine.client,
             CubeCount::Dynamic(bufs.sim_count.clone().binding()),
-            CubeDim::new_1d(1),
+            CubeDim::new_3d(CUBE_DIM, CUBE_DIM, CUBE_DIM),
             BufferArg::from_raw_parts(bufs.claim.clone(), tpt_core::voxel3d::VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.sim_list.clone(), C_BRICK_COUNT as usize),
         );
@@ -743,37 +678,6 @@ pub(crate) fn claim(engine: &Voxel3dEngine) {
             BufferArg::from_raw_parts(bufs.grav_force_y.clone(), tpt_core::voxel3d::AIR_COUNT),
             BufferArg::from_raw_parts(bufs.grav_force_z.clone(), tpt_core::voxel3d::AIR_COUNT),
             BufferArg::from_raw_parts(bufs.claim.clone(), tpt_core::voxel3d::VOXEL_COUNT),
-            tick,
-            gx,
-            gy,
-            gz,
-            edge_mode,
-        );
-    }
-}
-
-/// Sets the occupancy bits of every winning destination.
-pub(crate) fn mark_bits(engine: &Voxel3dEngine) {
-    let bufs: &Voxel3dBuffers = &engine.bufs;
-    let tick = engine.tick as u32;
-    let [gx, gy, gz] = engine.config.gravity;
-    let edge_mode = engine.config.edge_mode as u32;
-    unsafe {
-        mark_bits_kernel::launch_unchecked(
-            &engine.client,
-            CubeCount::Dynamic(bufs.sim_count.clone().binding()),
-            CubeDim::new_3d(CUBE_DIM, CUBE_DIM, CUBE_DIM),
-            BufferArg::from_raw_parts(bufs.voxel_a.clone(), tpt_core::voxel3d::VOXEL_COUNT),
-            BufferArg::from_raw_parts(bufs.voxel_b.clone(), tpt_core::voxel3d::VOXEL_COUNT),
-            BufferArg::from_raw_parts(bufs.sim_bits.clone(), super::C_BRICK_WORDS as usize),
-            BufferArg::from_raw_parts(bufs.sim_list.clone(), C_BRICK_COUNT as usize),
-            BufferArg::from_raw_parts(engine.elements.table.clone(), C_ELEM_WORDS * 256),
-            BufferArg::from_raw_parts(bufs.grav_force_x.clone(), tpt_core::voxel3d::AIR_COUNT),
-            BufferArg::from_raw_parts(bufs.grav_force_y.clone(), tpt_core::voxel3d::AIR_COUNT),
-            BufferArg::from_raw_parts(bufs.grav_force_z.clone(), tpt_core::voxel3d::AIR_COUNT),
-            BufferArg::from_raw_parts(bufs.claim.clone(), tpt_core::voxel3d::VOXEL_COUNT),
-            BufferArg::from_raw_parts(bufs.leaf_masks.clone(), tpt_core::voxel3d::LEAF_WORD_COUNT),
-            BufferArg::from_raw_parts(bufs.coarse_masks.clone(), super::super::COARSE_MASK_WORDS),
             tick,
             gx,
             gy,

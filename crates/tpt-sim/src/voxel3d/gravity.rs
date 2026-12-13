@@ -128,6 +128,7 @@ fn gravity_gather_kernel(
     aux_tmp: &[i32],
     sim_list: &[u32],
     mass: &mut [Atomic<i32>],
+    grav_active: &mut [Atomic<u32>],
 ) {
     let brick = sim_list[CUBE_POS_X as usize];
     let brick_x = brick & 31u32;
@@ -162,7 +163,58 @@ fn gravity_gather_kernel(
             }
         }
     }
-    mass[cell as usize].fetch_add(acc);
+    if acc != 0i32 {
+        mass[cell as usize].fetch_add(acc);
+        grav_active[0].store(1u32);
+    }
+}
+
+/// Computes indirect dispatch arguments so idle scenes (zero gravity mass)
+/// skip all 24 Jacobi iterations, force derivation, and mass clear.
+#[cube(launch_unchecked)]
+fn gravity_prepare_dispatch_kernel(
+    grav_active: &mut [Atomic<u32>],
+    grav_dispatch: &mut [u32],
+    grav_zero_dispatch: &mut [u32],
+) {
+    if ABSOLUTE_POS == 0usize {
+        let cur = grav_active[0].load();
+        let prev = grav_active[1].load();
+        grav_active[1].store(cur);
+        grav_active[0].store(0u32);
+        let mut solve_groups = 0u32;
+        let mut zero_groups = 0u32;
+        if cur != 0u32 {
+            solve_groups = GRAV_GROUPS;
+        } else if prev != 0u32 {
+            zero_groups = GRAV_GROUPS;
+        }
+        grav_dispatch[0] = solve_groups;
+        grav_dispatch[1] = 1u32;
+        grav_dispatch[2] = 1u32;
+        grav_zero_dispatch[0] = zero_groups;
+        grav_zero_dispatch[1] = 1u32;
+        grav_zero_dispatch[2] = 1u32;
+    }
+}
+
+/// Zeroes potential and force fields once when gravity transitions active -> idle.
+#[cube(launch_unchecked)]
+fn gravity_zero_kernel(
+    u_a: &mut [f32],
+    u_b: &mut [f32],
+    force_x: &mut [f32],
+    force_y: &mut [f32],
+    force_z: &mut [f32],
+) {
+    let i = CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X;
+    if i < GRAV_CELLS {
+        u_a[i as usize] = 0.0f32;
+        u_b[i as usize] = 0.0f32;
+        force_x[i as usize] = 0.0f32;
+        force_y[i as usize] = 0.0f32;
+        force_z[i as usize] = 0.0f32;
+    }
 }
 
 /// One Jacobi sweep of `laplacian(u) = 4 * pi * G * rho` with `u = 0` on the
@@ -227,11 +279,22 @@ fn gravity_force_kernel(u: &[f32], force_x: &mut [f32], force_y: &mut [f32], for
 /// publishes the force field consumed by the movement passes.
 pub(crate) fn solve(engine: &mut Voxel3dEngine) {
     let client = engine.client.clone();
+    unsafe {
+        gravity_prepare_dispatch_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            BufferArg::from_raw_parts(engine.bufs.grav_active.clone(), 2),
+            BufferArg::from_raw_parts(engine.bufs.grav_dispatch.clone(), 3),
+            BufferArg::from_raw_parts(engine.bufs.grav_zero_dispatch.clone(), 3),
+        );
+    }
+    let solve_cubes = CubeCount::Dynamic(engine.bufs.grav_dispatch.clone().binding());
     for _ in 0..GRAVITY_ITERATIONS {
         unsafe {
             gravity_jacobi_kernel::launch_unchecked(
                 &client,
-                CubeCount::Static(GRAV_GROUPS, 1, 1),
+                solve_cubes.clone(),
                 CubeDim::new_1d(GRAV_THREADS),
                 BufferArg::from_raw_parts(engine.bufs.grav_potential.clone(), GRAV_CELLS as usize),
                 BufferArg::from_raw_parts(
@@ -249,9 +312,19 @@ pub(crate) fn solve(engine: &mut Voxel3dEngine) {
     unsafe {
         gravity_force_kernel::launch_unchecked(
             &client,
-            CubeCount::Static(GRAV_GROUPS, 1, 1),
+            solve_cubes,
             CubeDim::new_1d(GRAV_THREADS),
             BufferArg::from_raw_parts(engine.bufs.grav_potential.clone(), GRAV_CELLS as usize),
+            BufferArg::from_raw_parts(engine.bufs.grav_force_x.clone(), GRAV_CELLS as usize),
+            BufferArg::from_raw_parts(engine.bufs.grav_force_y.clone(), GRAV_CELLS as usize),
+            BufferArg::from_raw_parts(engine.bufs.grav_force_z.clone(), GRAV_CELLS as usize),
+        );
+        gravity_zero_kernel::launch_unchecked(
+            &client,
+            CubeCount::Dynamic(engine.bufs.grav_zero_dispatch.clone().binding()),
+            CubeDim::new_1d(GRAV_THREADS),
+            BufferArg::from_raw_parts(engine.bufs.grav_potential.clone(), GRAV_CELLS as usize),
+            BufferArg::from_raw_parts(engine.bufs.grav_potential_tmp.clone(), GRAV_CELLS as usize),
             BufferArg::from_raw_parts(engine.bufs.grav_force_x.clone(), GRAV_CELLS as usize),
             BufferArg::from_raw_parts(engine.bufs.grav_force_y.clone(), GRAV_CELLS as usize),
             BufferArg::from_raw_parts(engine.bufs.grav_force_z.clone(), GRAV_CELLS as usize),
@@ -265,7 +338,7 @@ pub(crate) fn clear_mass(engine: &Voxel3dEngine) {
     unsafe {
         gravity_clear_kernel::launch_unchecked(
             &engine.client,
-            CubeCount::Static(GRAV_GROUPS, 1, 1),
+            CubeCount::Dynamic(engine.bufs.grav_dispatch.clone().binding()),
             CubeDim::new_1d(GRAV_THREADS),
             BufferArg::from_raw_parts(engine.bufs.grav_mass.clone(), GRAV_CELLS as usize),
         );
@@ -284,6 +357,7 @@ pub(crate) fn gather(engine: &Voxel3dEngine) {
             BufferArg::from_raw_parts(bufs.aux_tmp.clone(), VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.sim_list.clone(), super::step::C_BRICK_COUNT as usize),
             BufferArg::from_raw_parts(bufs.grav_mass.clone(), GRAV_CELLS as usize),
+            BufferArg::from_raw_parts(bufs.grav_active.clone(), 2),
         );
     }
 }

@@ -13,8 +13,7 @@
 use cubecl::bytes::Bytes;
 use cubecl::client::Client;
 use cubecl::server::Handle;
-use tpt_core::constants::{PT_NONE, pmap_id};
-use tpt_core::particle::GpuParticle;
+use tpt_core::constants::PT_NONE;
 
 use super::{FULL_PARTICLE_UPLOAD, PixelProbe, SimBuffers, WORD};
 
@@ -195,7 +194,8 @@ impl SimBuffers {
         upload(c, &self.gpu_air_ohv, &self.air_ohv);
     }
 
-    fn upload_walls(&self) {
+    fn upload_walls(&mut self) {
+        self.has_walls = self.wall_bmap.iter().any(|&w| w != 0);
         let c = &self.client;
         upload(c, &self.gpu_fan_vx, &self.fan_vx);
         upload(c, &self.gpu_fan_vy, &self.fan_vy);
@@ -229,7 +229,7 @@ impl SimBuffers {
         self.host_wall_state_dirty = false;
     }
 
-    fn upload_grids(&self) {
+    fn upload_grids(&mut self) {
         self.upload_maps();
         self.upload_air();
         self.upload_walls();
@@ -637,89 +637,10 @@ impl SimBuffers {
     pub fn probe_pixel(&self, x: i32, y: i32) -> Option<PixelProbe> {
         let pixel = self.pixel_index(x, y)?;
         let cell = self.cell_index(x, y)?;
-        let word_handle = |handle: Handle, index: usize, len: usize| {
-            handle
-                .offset_start((index * WORD) as u64)
-                .offset_end(((len - index - 1) * WORD) as u64)
-        };
-        let handles = vec![
-            word_handle(self.gpu_pmap.clone(), pixel, self.pmap.len()),
-            word_handle(self.gpu_photons.clone(), pixel, self.photons.len()),
-            word_handle(self.gpu_wall_bmap.clone(), cell, self.wall_bmap.len()),
-            word_handle(self.gpu_wall_emap.clone(), cell, self.wall_emap.len()),
-            word_handle(self.gpu_air_pv.clone(), cell, self.air_pv.len()),
-        ];
-        let readback = self.client.read(handles).ok()?;
-        let word = |index: usize| -> u32 {
-            let bytes: &[u8] = &readback[index];
-            if bytes.len() < WORD {
-                return 0;
-            }
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        };
-        let pmap_word = word(0);
-        let photons_word = word(1);
-        let wall = (word(2) & 0xFF) as u8;
-        let emap = (word(3) & 0xFF) as u8;
-        let pressure = f32::from_bits(word(4));
-
-        let id = pmap_id(pmap_word).or_else(|| pmap_id(photons_word));
-        let particle = id.and_then(|id| {
-            let id = id as usize;
-            if id >= self.capacity {
-                return None;
-            }
-            let handles = vec![
-                word_handle(self.gpu_part_ty.clone(), id, self.capacity),
-                word_handle(self.gpu_part_life.clone(), id, self.capacity),
-                word_handle(self.gpu_part_ctype.clone(), id, self.capacity),
-                word_handle(self.gpu_part_x.clone(), id, self.capacity),
-                word_handle(self.gpu_part_y.clone(), id, self.capacity),
-                word_handle(self.gpu_part_vx.clone(), id, self.capacity),
-                word_handle(self.gpu_part_vy.clone(), id, self.capacity),
-                word_handle(self.gpu_part_temp.clone(), id, self.capacity),
-                word_handle(self.gpu_part_flags.clone(), id, self.capacity),
-                word_handle(self.gpu_part_tmp.clone(), id, self.capacity),
-                word_handle(self.gpu_part_tmp2.clone(), id, self.capacity),
-                word_handle(self.gpu_part_tmp3.clone(), id, self.capacity),
-                word_handle(self.gpu_part_tmp4.clone(), id, self.capacity),
-                word_handle(self.gpu_part_dcolour.clone(), id, self.capacity),
-            ];
-            let rb = self.client.read(handles).ok()?;
-            let w = |index: usize| -> u32 {
-                let bytes: &[u8] = &rb[index];
-                if bytes.len() < WORD {
-                    return 0;
-                }
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-            };
-            let p = GpuParticle {
-                ty: w(0),
-                life: w(1) as i32,
-                ctype: w(2),
-                x: f32::from_bits(w(3)),
-                y: f32::from_bits(w(4)),
-                vx: f32::from_bits(w(5)),
-                vy: f32::from_bits(w(6)),
-                temp: f32::from_bits(w(7)),
-                flags: w(8),
-                tmp: w(9) as i32,
-                tmp2: w(10) as i32,
-                tmp3: w(11) as i32,
-                tmp4: w(12) as i32,
-                dcolour: w(13),
-                _pad0: 0,
-                _pad1: 0,
-            };
-            if p.ty == PT_NONE { None } else { Some(p) }
-        });
-
-        Some(PixelProbe {
-            particle,
-            wall,
-            emap,
-            pressure,
-        })
+        crate::live_count::launch_probe_pixel_kernels(self, pixel, cell);
+        let readback = self.client.read(vec![self.gpu_probe_out.clone()]).ok()?;
+        let raw: &[u8] = readback.first()?;
+        crate::live_count::decode_probe_bytes(raw)
     }
 
     /// Refreshes [`Self::active_count`] from the device.
@@ -744,99 +665,13 @@ impl SimBuffers {
     ) -> Option<crate::live_count::PendingRead<Option<PixelProbe>>> {
         let pixel = self.pixel_index(x, y)?;
         let cell = self.cell_index(x, y)?;
-        let word_handle = |handle: Handle, index: usize, len: usize| {
-            handle
-                .offset_start((index * WORD) as u64)
-                .offset_end(((len - index - 1) * WORD) as u64)
-        };
-        let handles = vec![
-            word_handle(self.gpu_pmap.clone(), pixel, self.pmap.len()),
-            word_handle(self.gpu_photons.clone(), pixel, self.photons.len()),
-            word_handle(self.gpu_wall_bmap.clone(), cell, self.wall_bmap.len()),
-            word_handle(self.gpu_wall_emap.clone(), cell, self.wall_emap.len()),
-            word_handle(self.gpu_air_pv.clone(), cell, self.air_pv.len()),
-        ];
+        crate::live_count::launch_probe_pixel_kernels(self, pixel, cell);
         let client = self.client.clone();
-        let capacity = self.capacity;
-        let part_handles = [
-            self.gpu_part_ty.clone(),
-            self.gpu_part_life.clone(),
-            self.gpu_part_ctype.clone(),
-            self.gpu_part_x.clone(),
-            self.gpu_part_y.clone(),
-            self.gpu_part_vx.clone(),
-            self.gpu_part_vy.clone(),
-            self.gpu_part_temp.clone(),
-            self.gpu_part_flags.clone(),
-            self.gpu_part_tmp.clone(),
-            self.gpu_part_tmp2.clone(),
-            self.gpu_part_tmp3.clone(),
-            self.gpu_part_tmp4.clone(),
-            self.gpu_part_dcolour.clone(),
-        ];
+        let handle = self.gpu_probe_out.clone();
         let fut = Box::pin(async move {
-            let readback = client.read_async(handles).await.ok()?;
-            let word = |index: usize| -> u32 {
-                let bytes: &[u8] = &readback[index];
-                if bytes.len() < WORD {
-                    return 0;
-                }
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-            };
-            let pmap_word = word(0);
-            let photons_word = word(1);
-            let wall = (word(2) & 0xFF) as u8;
-            let emap = (word(3) & 0xFF) as u8;
-            let pressure = f32::from_bits(word(4));
-
-            let id = pmap_id(pmap_word).or_else(|| pmap_id(photons_word));
-            let particle = match id {
-                Some(id) if (id as usize) < capacity => {
-                    let id = id as usize;
-                    let handles = part_handles
-                        .into_iter()
-                        .map(|h| {
-                            h.offset_start((id * WORD) as u64)
-                                .offset_end(((capacity - id - 1) * WORD) as u64)
-                        })
-                        .collect();
-                    let rb = client.read_async(handles).await.ok()?;
-                    let w = |index: usize| -> u32 {
-                        let bytes: &[u8] = &rb[index];
-                        if bytes.len() < WORD {
-                            return 0;
-                        }
-                        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                    };
-                    let p = GpuParticle {
-                        ty: w(0),
-                        life: w(1) as i32,
-                        ctype: w(2),
-                        x: f32::from_bits(w(3)),
-                        y: f32::from_bits(w(4)),
-                        vx: f32::from_bits(w(5)),
-                        vy: f32::from_bits(w(6)),
-                        temp: f32::from_bits(w(7)),
-                        flags: w(8),
-                        tmp: w(9) as i32,
-                        tmp2: w(10) as i32,
-                        tmp3: w(11) as i32,
-                        tmp4: w(12) as i32,
-                        dcolour: w(13),
-                        _pad0: 0,
-                        _pad1: 0,
-                    };
-                    if p.ty == PT_NONE { None } else { Some(p) }
-                }
-                _ => None,
-            };
-
-            Some(PixelProbe {
-                particle,
-                wall,
-                emap,
-                pressure,
-            })
+            let readback = client.read_async(vec![handle]).await.ok()?;
+            let raw: &[u8] = readback.first()?;
+            crate::live_count::decode_probe_bytes(raw)
         });
         Some(crate::live_count::PendingRead::spawn(fut))
     }

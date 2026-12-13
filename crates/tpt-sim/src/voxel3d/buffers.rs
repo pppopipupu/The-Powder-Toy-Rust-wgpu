@@ -15,6 +15,7 @@
 
 use core::mem::size_of;
 
+use cubecl::bytes::Bytes;
 use cubecl::client::Client;
 use cubecl::server::Handle;
 
@@ -97,6 +98,8 @@ pub struct Voxel3dBuffers {
     pub mutation_queue: Handle,
     /// Indirect record count `[x, 1, 1]` for the mutation drain.
     pub mutation_count: Handle,
+    /// Indirect workgroup count `[ceil(min(count, cap)/64), 1, 1]` for mutation drain.
+    pub mutation_dispatch: Handle,
     /// TNT flood visited bitset (`FLOOD_MARK_WORDS` words).
     pub flood_marks: Handle,
     /// TNT flood BFS queue (`VOXEL_COUNT` voxel indices).
@@ -116,6 +119,12 @@ pub struct Voxel3dBuffers {
     pub grav_force_y: Handle,
     /// Newtonian force along z per 4³ cell.
     pub grav_force_z: Handle,
+    /// Gravity activity flags `[current_active, prev_active]` for zero-cost idle gating.
+    pub grav_active: Handle,
+    /// Indirect workgroup count `[GRAV_GROUPS or 0, 1, 1]` for gravity Jacobi/force/clear.
+    pub grav_dispatch: Handle,
+    /// Indirect workgroup count `[GRAV_GROUPS or 0, 1, 1]` for active->idle force zeroing.
+    pub grav_zero_dispatch: Handle,
 }
 
 impl Voxel3dBuffers {
@@ -126,27 +135,34 @@ impl Voxel3dBuffers {
     /// small enough to re-upload as zeroed pages. This is a user-triggered
     /// reset, never part of the tick path.
     pub fn reset(&mut self) {
-        self.leaf_masks = zeroed_words(&self.client, LEAF_WORD_COUNT);
-        self.coarse_masks = zeroed_words(&self.client, COARSE_MASK_WORDS);
-        self.brick_occupied = zeroed_words(&self.client, BRICK_BIT_WORDS);
-        self.active_bits = zeroed_words(&self.client, BRICK_BIT_WORDS);
-        self.prev_active_bits = zeroed_words(&self.client, BRICK_BIT_WORDS);
-        self.sim_bits = zeroed_words(&self.client, BRICK_BIT_WORDS);
-        self.dirty_bricks = zeroed_words(&self.client, BRICK_BIT_WORDS);
-        self.sim_count = zeroed_words(&self.client, SIM_COUNT_WORDS);
-        // The voxel-sized arrays keep their handles: `clear_world` below zeroes
-        // every one of them that a pass can read, and `mutation_count` /
-        // `flood_state` are recreated cleared, so their queues are never
-        // indexed. Reallocating them only churned ~450 MiB of device memory.
-        self.mutation_count = zeroed_words(&self.client, SIM_COUNT_WORDS);
-        self.flood_marks = zeroed_words(&self.client, FLOOD_MARK_WORDS);
-        self.flood_state = zeroed_words(&self.client, 2);
-        self.grav_mass = zeroed_words(&self.client, AIR_COUNT);
-        self.grav_potential = zeroed_words(&self.client, AIR_COUNT);
-        self.grav_potential_tmp = zeroed_words(&self.client, AIR_COUNT);
-        self.grav_force_x = zeroed_words(&self.client, AIR_COUNT);
-        self.grav_force_y = zeroed_words(&self.client, AIR_COUNT);
-        self.grav_force_z = zeroed_words(&self.client, AIR_COUNT);
+        // Flush deferred CubeCL launches before overwriting or replacing buffers
+        // referenced by `CubeCount::Dynamic` (`sim_count`, `mutation_dispatch`,
+        // `grav_dispatch`, `grav_zero_dispatch`).
+        let _ = self.client.flush();
+        let zero_in_place = |handle: &Handle, words: usize| {
+            self.client.write(handle, Bytes::from_elems(vec![0u32; words]));
+        };
+        zero_in_place(&self.leaf_masks, LEAF_WORD_COUNT);
+        zero_in_place(&self.coarse_masks, COARSE_MASK_WORDS);
+        zero_in_place(&self.brick_occupied, BRICK_BIT_WORDS);
+        zero_in_place(&self.active_bits, BRICK_BIT_WORDS);
+        zero_in_place(&self.prev_active_bits, BRICK_BIT_WORDS);
+        zero_in_place(&self.sim_bits, BRICK_BIT_WORDS);
+        zero_in_place(&self.dirty_bricks, BRICK_BIT_WORDS);
+        zero_in_place(&self.sim_count, SIM_COUNT_WORDS);
+        zero_in_place(&self.mutation_count, SIM_COUNT_WORDS);
+        zero_in_place(&self.mutation_dispatch, SIM_COUNT_WORDS);
+        zero_in_place(&self.flood_marks, FLOOD_MARK_WORDS);
+        zero_in_place(&self.flood_state, 2);
+        zero_in_place(&self.grav_mass, AIR_COUNT);
+        zero_in_place(&self.grav_potential, AIR_COUNT);
+        zero_in_place(&self.grav_potential_tmp, AIR_COUNT);
+        zero_in_place(&self.grav_force_x, AIR_COUNT);
+        zero_in_place(&self.grav_force_y, AIR_COUNT);
+        zero_in_place(&self.grav_force_z, AIR_COUNT);
+        zero_in_place(&self.grav_active, 2);
+        zero_in_place(&self.grav_dispatch, SIM_COUNT_WORDS);
+        zero_in_place(&self.grav_zero_dispatch, SIM_COUNT_WORDS);
         self.clear_world();
     }
 
@@ -181,6 +197,7 @@ impl Voxel3dBuffers {
             spawn_claim: client.empty(voxel_bytes),
             mutation_queue: client.empty(MUTATION_CAPACITY * MUTATION_STRIDE * WORD),
             mutation_count: zeroed_words(&client, SIM_COUNT_WORDS),
+            mutation_dispatch: zeroed_words(&client, SIM_COUNT_WORDS),
             flood_marks: zeroed_words(&client, FLOOD_MARK_WORDS),
             flood_queue: client.empty(voxel_bytes),
             flood_state: zeroed_words(&client, 2),
@@ -190,6 +207,9 @@ impl Voxel3dBuffers {
             grav_force_x: zeroed_words(&client, AIR_COUNT),
             grav_force_y: zeroed_words(&client, AIR_COUNT),
             grav_force_z: zeroed_words(&client, AIR_COUNT),
+            grav_active: zeroed_words(&client, 2),
+            grav_dispatch: zeroed_words(&client, SIM_COUNT_WORDS),
+            grav_zero_dispatch: zeroed_words(&client, SIM_COUNT_WORDS),
         };
         buffers.clear_world();
         buffers

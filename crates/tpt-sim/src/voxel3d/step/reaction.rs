@@ -206,7 +206,7 @@ fn neighbour_info(
             nty = nword & C_TY_MASK;
             ntemp = ((nword >> C_TEMP_SHIFT) & C_TEMP_MASK) as f32 * 0.125f32;
             let base = (nty as usize) * C_ELEM_WORDS;
-            nconduct = f32::reinterpret(table[base + C_ELEM_HEAT_CONDUCT]);
+            nconduct = f32::reinterpret(table[base + C_ELEM_HEAT_CONDUCT]) * (1.0f32 / 255.0f32);
         } else if air_enabled != 0u32 {
             ntemp = air_at(air_temp, nx, ny, nz);
         }
@@ -258,7 +258,8 @@ fn react_voxel(
     let flags = table[base + C_ELEM_FLAGS];
     let props = table[base + C_ELEM_TPT_PROPS];
     let self_temp = ((word >> C_TEMP_SHIFT) & C_TEMP_MASK) as f32 * 0.125f32;
-    let self_conduct = f32::reinterpret(table[base + C_ELEM_HEAT_CONDUCT]);
+    let self_conduct =
+        f32::reinterpret(table[base + C_ELEM_HEAT_CONDUCT]) * (1.0f32 / 255.0f32);
     let life_in = (word >> C_LIFE_SHIFT) & C_LIFE_MASK;
 
     let xi = x as i32;
@@ -939,11 +940,12 @@ fn react_voxel(
                                 if ni != C_NONE {
                                     let nty = voxel_a[ni as usize] & C_TY_MASK;
                                     if nty == C_PT_SPRK
-                                        || (out_temp >= 973.15f32
+                                        || (nty != 0u32
+                                            && out_temp >= 973.15f32
                                             && chance(
                                                 hash_u32(mix_index(ni, NEIGHBOUR_SALT) ^ rng),
                                                 1u32,
-                                                20u32,
+                                                100u32,
                                             ))
                                     {
                                         ignite = 1u32;
@@ -1011,11 +1013,12 @@ fn react_voxel(
                             if ni != C_NONE {
                                 let nty = voxel_a[ni as usize] & C_TY_MASK;
                                 if nty == C_PT_SPRK
-                                    || (out_temp >= 673.15f32
+                                    || (nty != 0u32
+                                        && out_temp >= 673.15f32
                                         && chance(
                                             hash_u32(mix_index(ni, NEIGHBOUR_SALT) ^ rng),
                                             1u32,
-                                            15u32,
+                                            75u32,
                                         ))
                                 {
                                     ignite = 1u32;
@@ -1438,22 +1441,16 @@ fn react_voxel(
                                         );
                                     }
                                 } else if nty == C_PT_COAL || nty == C_PT_BCOL {
-                                    // `FIRE.cpp:180-200`.
+                                    // `FIRE.cpp:180-200` (scaled 5x for 3D
+                                    // 5x5x5 = 124 neighbours vs 2D 5x5 = 24).
                                     if flame_kind == C_PT_FIRE || flame_kind == C_PT_PLSM {
-                                        if nlife > 100u32 && chance(nseed, 1u32, 500u32) {
+                                        if nlife > 100u32 && chance(nseed, 1u32, 2500u32) {
                                             push_mutation(
                                                 mutation_queue,
                                                 mutation_count,
                                                 ni,
                                                 MODE_REPLACE,
-                                                pack_word(
-                                                    nty,
-                                                    nword as f32 * 0.0f32
-                                                        + ((nword >> C_TEMP_SHIFT) & C_TEMP_MASK)
-                                                            as f32
-                                                            * 0.125f32,
-                                                    99u32,
-                                                ),
+                                                pack_word(nty, ntemp, 99u32),
                                                 nctype,
                                                 ntmp,
                                                 ntmp2,
@@ -1511,22 +1508,29 @@ fn react_voxel(
                                     }
                                 } else {
                                     // Flammable ignition (`FIRE.cpp:304-321`).
+                                    // Use signed `i32` before clamping so
+                                    // negative pressure never wraps to a large
+                                    // `u32` (matching 2D `fire.rs:369-381`),
+                                    // and scale the denominator 5x (`5000`) to
+                                    // compensate for 3D's 5x5x5 = 124 neighbour
+                                    // volume vs 2D's 5x5 = 24 neighbours so
+                                    // `WOOD`, `OIL`, `DUST` burn slowly and
+                                    // randomly like 2D instead of chain-igniting.
                                     let target_pv = pv_at(
                                         pv,
                                         ni & 255u32,
                                         (ni >> 16u32) & 255u32,
                                         (ni >> 8u32) & 255u32,
                                     );
-                                    let mut roll = (nflammable as f32 + target_pv * 10.0f32) as u32;
-                                    if roll > 1000u32 {
-                                        // `chance` with a numerator > denominator
-                                        // always fires, matching the C++ `int`
-                                        // cast and `rng.chance(int, 1000)`.
-                                        roll = 1000u32;
+                                    let mut roll_i =
+                                        (nflammable as f32 + target_pv * 10.0f32) as i32;
+                                    if roll_i > 1000i32 {
+                                        roll_i = 1000i32;
                                     }
                                     if (surround_space > 0u32 || nexplosive != 0u32)
                                         && nflammable > 0u32
-                                        && chance(nseed, roll, 1000u32)
+                                        && roll_i > 0i32
+                                        && chance(nseed, roll_i as u32, 5000u32)
                                     {
                                         // `part_change_type`, then temp, life,
                                         // tmp and ctype overrides.

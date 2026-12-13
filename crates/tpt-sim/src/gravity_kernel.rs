@@ -759,13 +759,16 @@ pub fn step_gravity_element_updates(bufs: &mut SimBuffers, frame_seed: u32) {
     }
 
     let slots = bufs.used_slot_bound();
-    let (slot_cubes, slot_dim) = launch_grid(slots);
-    let (pixel_cubes, pixel_dim) = launch_grid(pixels);
+    let (_, slot_dim) = launch_grid(slots);
+    let (_, pixel_dim) = launch_grid(pixels);
 
     unsafe {
         graviton_update_kernel::launch_unchecked(
             &bufs.client,
-            CubeCount::Static(slot_cubes, 1, 1),
+            crate::reaction_kernel::dispatch::sim_grid(
+                bufs,
+                crate::reaction_kernel::dispatch::SIM_SLOT_GRAV_GRVT,
+            ),
             CubeDim::new_1d(slot_dim),
             BufferArg::from_raw_parts(bufs.gpu_part_ty.clone(), capacity),
             BufferArg::from_raw_parts(bufs.gpu_part_life.clone(), capacity),
@@ -778,7 +781,10 @@ pub fn step_gravity_element_updates(bufs: &mut SimBuffers, frame_seed: u32) {
 
         gravity_solid_update_kernel::launch_unchecked(
             &bufs.client,
-            CubeCount::Static(pixel_cubes, 1, 1),
+            crate::reaction_kernel::dispatch::sim_grid(
+                bufs,
+                crate::reaction_kernel::dispatch::SIM_SLOT_GRAV_SOLID,
+            ),
             CubeDim::new_1d(pixel_dim),
             BufferArg::from_raw_parts(bufs.gpu_pmap.clone(), pixels),
             BufferArg::from_raw_parts(bufs.gpu_part_ty.clone(), capacity),

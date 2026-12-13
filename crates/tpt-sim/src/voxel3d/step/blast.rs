@@ -38,8 +38,10 @@ const MAX_TEMP_K: f32 = 8191.875;
 /// World edge length.
 const WORLD: i32 = C_WORLD_DIM as i32;
 
+const BLAST_CAPACITY: u32 = 4_096;
 const _: () = assert!(STRIDE == 4u32);
 const _: () = assert!(RADIUS + 1 == SHELL_RADIUS);
+const _: () = assert!(BLAST_CAPACITY as usize == super::super::engine::EXPLOSION_CAPACITY);
 
 /// Air-cell index of a world coordinate (`CELL = 4`).
 #[cube]
@@ -58,18 +60,21 @@ fn embr_word(temp_k: f32, life: u32) -> u32 {
 }
 
 /// Applies every queued explosion.
+///
+/// Dispatched indirectly with `explosion_count` as `CubeCount::Dynamic`, so
+/// `CUBE_POS_X` is already in `0..explosion_count[0]` and `explosion_count`
+/// must not be bound again as a read-write atomic storage buffer.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn blast_kernel(
     explosion_queue: &[u32],
-    explosion_count: &[Atomic<u32>],
     voxel_a: &[u32],
     pv: &mut [Atomic<i32>],
     mutation_queue: &mut [u32],
     mutation_count: &mut [Atomic<u32>],
 ) {
     let slot = CUBE_POS_X;
-    if slot < explosion_count[0].load() {
+    if slot < BLAST_CAPACITY {
         let entry = (slot * STRIDE) as usize;
         let cx = explosion_queue[entry];
         let cy = explosion_queue[entry + 1usize];
@@ -163,13 +168,12 @@ pub(crate) fn apply(engine: &Voxel3dEngine) {
     unsafe {
         blast_kernel::launch_unchecked(
             &engine.client,
-            CubeCount::Static(super::super::engine::EXPLOSION_CAPACITY as u32, 1, 1),
+            CubeCount::Dynamic(engine.explosion_count.clone().binding()),
             CubeDim::new_1d(1),
             BufferArg::from_raw_parts(
                 engine.explosion_queue.clone(),
                 super::super::engine::EXPLOSION_CAPACITY * super::super::engine::EXPLOSION_STRIDE,
             ),
-            BufferArg::from_raw_parts(engine.explosion_count.clone(), 3),
             BufferArg::from_raw_parts(bufs.voxel_a.clone(), tpt_core::voxel3d::VOXEL_COUNT),
             BufferArg::from_raw_parts(engine.air.pv.clone(), tpt_core::voxel3d::AIR_COUNT),
             BufferArg::from_raw_parts(

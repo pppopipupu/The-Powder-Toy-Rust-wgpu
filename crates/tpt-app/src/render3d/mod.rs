@@ -90,6 +90,8 @@ pub struct Renderer3d {
     rigid: Option<RigidRenderBuffers>,
     /// Zeroed rigid-body placeholders used while no solver state is bound.
     placeholder_rigid: Option<RigidRenderBuffers>,
+    /// Cached scene bind group keyed by underlying wgpu buffers.
+    cached_scene_binding: Option<bindings::SceneBinding>,
     /// Number of storage buffers bound by the last frame (0 before the first
     /// successful frame).
     storage_buffers: usize,
@@ -136,6 +138,7 @@ impl Renderer3d {
             palette: None,
             rigid: None,
             placeholder_rigid: None,
+            cached_scene_binding: None,
             storage_buffers: 0,
             reported_binding_error: false,
         }
@@ -214,22 +217,22 @@ impl Renderer3d {
                 .expect("the placeholder rigid buffers were created above"),
         };
 
-        let binding = bindings::create_scene_bind_group(
+        let binding = match bindings::refresh_scene_bind_group(
+            &mut self.cached_scene_binding,
             device,
             &self.scene_layout,
             &self.uniform,
             world,
             palette,
             rigid,
-        );
-
-        let binding = match binding {
+        ) {
             Ok(binding) => {
                 self.storage_buffers = binding.storage_buffers;
                 self.reported_binding_error = false;
                 binding
             }
             Err(error) => {
+                self.cached_scene_binding = None;
                 self.storage_buffers = 0;
                 if !self.reported_binding_error {
                     eprintln!("[render3d] skipping frame: {error}");

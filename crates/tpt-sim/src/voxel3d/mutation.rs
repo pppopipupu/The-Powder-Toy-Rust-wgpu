@@ -42,8 +42,7 @@ use cubecl::prelude::*;
 use super::Voxel3dBuffers;
 use super::engine::Voxel3dEngine;
 use super::step::{
-    C_BRICK_COUNT, C_NONE, C_TY_MASK, brick_bit, brick_of_index, mark_brick_bits, mark_leaf_coarse,
-    seed_u32,
+    C_BRICK_COUNT, C_NONE, C_TY_MASK, brick_bit, brick_of_index, mark_brick_bits, seed_u32,
 };
 use tpt_core::voxel3d::VOXEL_COUNT;
 
@@ -57,6 +56,8 @@ pub const MODE_CREATE: u32 = 0;
 pub const MODE_REPLACE: u32 = 1;
 /// Kill the target (`kill_part`).
 pub const MODE_KILL: u32 = 2;
+/// Threads per workgroup for the mutation drain passes.
+const DRAIN_THREADS: u32 = 64;
 
 const _: () = assert!(MUTATION_CAPACITY == super::buffers::MUTATION_CAPACITY as u32);
 const _: () = assert!(MUTATION_STRIDE == super::buffers::MUTATION_STRIDE as u32);
@@ -101,15 +102,39 @@ fn claim_key(mode: u32, slot: u32) -> u32 {
     key
 }
 
+/// Computes the indirect workgroup count `[ceil(min(count, cap)/64), 1, 1]`
+/// so empty ticks launch zero workgroups instead of scanning `MUTATION_CAPACITY`.
+#[cube(launch_unchecked)]
+#[allow(clippy::manual_div_ceil)]
+fn prepare_mutation_dispatch_kernel(count: &[Atomic<u32>], dispatch: &mut [u32]) {
+    if ABSOLUTE_POS == 0usize {
+        let raw = count[0].load();
+        let clamped = if raw > MUTATION_CAPACITY {
+            MUTATION_CAPACITY
+        } else {
+            raw
+        };
+        dispatch[0] = (clamped + DRAIN_THREADS - 1u32) / DRAIN_THREADS;
+        dispatch[1] = 1u32;
+        dispatch[2] = 1u32;
+    }
+}
+
 /// One thread per record: publishes its priority for the target cell.
 #[cube(launch_unchecked)]
 fn arbitrate_kernel(queue: &[u32], count: &[Atomic<u32>], spawn_claim: &mut [Atomic<u32>]) {
-    let slot = CUBE_POS_X;
-    if slot < count[0].load() {
+    let slot = CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X;
+    let raw = count[0].load();
+    let total = if raw > MUTATION_CAPACITY {
+        MUTATION_CAPACITY
+    } else {
+        raw
+    };
+    if slot < total {
         let base = (slot * MUTATION_STRIDE) as usize;
         let target = queue[base];
         let mode = queue[base + 1usize];
-        if target != C_NONE {
+        if target != C_NONE && target < VOXEL_COUNT as u32 {
             spawn_claim[target as usize].fetch_max(claim_key(mode, slot));
         }
     }
@@ -131,13 +156,17 @@ fn apply_kernel(
     aux_tmp: &mut [i32],
     aux_tmp2: &mut [i32],
     aux_tmp3: &mut [i32],
-    leaf_masks: &mut [Atomic<u32>],
-    coarse_masks: &mut [Atomic<u32>],
     brick_occupied: &mut [Atomic<u32>],
     dirty_bricks: &mut [Atomic<u32>],
 ) {
-    let slot = CUBE_POS_X;
-    if slot < count[0].load() {
+    let slot = CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X;
+    let raw = count[0].load();
+    let total = if raw > MUTATION_CAPACITY {
+        MUTATION_CAPACITY
+    } else {
+        raw
+    };
+    if slot < total {
         let base = (slot * MUTATION_STRIDE) as usize;
         let target = queue[base];
         let mode = queue[base + 1usize];
@@ -169,7 +198,6 @@ fn apply_kernel(
                     }
                     let brick = brick_of_index(target);
                     if word != 0u32 && (word & C_TY_MASK) != 0u32 {
-                        mark_leaf_coarse(leaf_masks, coarse_masks, target);
                         mark_brick_bits(brick_occupied, dirty_bricks, brick);
                     } else {
                         // A cleared cell only needs its masks rebuilt; the
@@ -190,10 +218,17 @@ fn apply_kernel(
 pub(crate) fn drain(engine: &Voxel3dEngine) {
     let bufs: &Voxel3dBuffers = &engine.bufs;
     unsafe {
+        prepare_mutation_dispatch_kernel::launch_unchecked(
+            &engine.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            BufferArg::from_raw_parts(bufs.mutation_count.clone(), 3),
+            BufferArg::from_raw_parts(bufs.mutation_dispatch.clone(), 3),
+        );
         arbitrate_kernel::launch_unchecked(
             &engine.client,
-            CubeCount::Static(MUTATION_CAPACITY, 1, 1),
-            CubeDim::new_1d(1),
+            CubeCount::Dynamic(bufs.mutation_dispatch.clone().binding()),
+            CubeDim::new_1d(DRAIN_THREADS),
             BufferArg::from_raw_parts(
                 bufs.mutation_queue.clone(),
                 (MUTATION_CAPACITY * MUTATION_STRIDE) as usize,
@@ -203,8 +238,8 @@ pub(crate) fn drain(engine: &Voxel3dEngine) {
         );
         apply_kernel::launch_unchecked(
             &engine.client,
-            CubeCount::Static(MUTATION_CAPACITY, 1, 1),
-            CubeDim::new_1d(1),
+            CubeCount::Dynamic(bufs.mutation_dispatch.clone().binding()),
+            CubeDim::new_1d(DRAIN_THREADS),
             BufferArg::from_raw_parts(
                 bufs.mutation_queue.clone(),
                 (MUTATION_CAPACITY * MUTATION_STRIDE) as usize,
@@ -216,8 +251,6 @@ pub(crate) fn drain(engine: &Voxel3dEngine) {
             BufferArg::from_raw_parts(bufs.aux_tmp.clone(), VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.aux_tmp2.clone(), VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.aux_tmp3.clone(), VOXEL_COUNT),
-            BufferArg::from_raw_parts(bufs.leaf_masks.clone(), tpt_core::voxel3d::LEAF_WORD_COUNT),
-            BufferArg::from_raw_parts(bufs.coarse_masks.clone(), super::buffers::COARSE_MASK_WORDS),
             BufferArg::from_raw_parts(bufs.brick_occupied.clone(), super::buffers::BRICK_BIT_WORDS),
             BufferArg::from_raw_parts(bufs.dirty_bricks.clone(), super::buffers::BRICK_BIT_WORDS),
         );

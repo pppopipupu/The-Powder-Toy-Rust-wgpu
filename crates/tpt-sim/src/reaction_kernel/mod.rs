@@ -1223,7 +1223,9 @@ pub fn step_reactions_gpu(bufs: &mut SimBuffers, registry: &ElementRegistry, fra
     if has_stickman {
         stickman::launch(bufs, &dims);
     }
-    launch_wall_pass(bufs, &dims);
+    if bufs.has_walls {
+        launch_wall_pass(bufs, &dims);
+    }
 
     // They run after the life timers, which may have just killed particles,
     // and before movement — the order of TPT's `UpdateParticles`.

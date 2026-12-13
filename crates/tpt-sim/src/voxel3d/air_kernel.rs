@@ -1,4 +1,4 @@
-#![allow(clippy::manual_range_contains)]
+#![allow(clippy::manual_range_contains, clippy::manual_clamp)]
 
 //! CubeCL kernels for the 64³ air/pressure field (plan §5).
 //!
@@ -56,7 +56,14 @@ const STRIDE_Y: usize = AIR_AXIS * AIR_AXIS;
 const AMBIENT_K: f32 = 293.15;
 
 /// Velocity gained per Kelvin above ambient, in cells per tick.
-const BUOYANCY: f32 = 0.02;
+///
+/// Scaled to match C++ TPT's Boussinesq convection (`Air.cpp:228-235`) so hot
+/// fire plumes rise gently without saturating `vy` to `MAX_SPEED` and pumping
+/// `pv` into runaway overpressure.
+const BUOYANCY: f32 = 0.0005;
+
+/// Maximum per-tick buoyancy acceleration, in cells per tick.
+const MAX_BUOYANCY: f32 = 0.15;
 
 /// Velocity damping applied once per solve.
 const DAMPING: f32 = 0.99;
@@ -189,6 +196,7 @@ pub(crate) fn air_clear_kernel(
     temp: &mut [f32],
     solid: &mut [f32],
     pv: &mut [Atomic<i32>],
+    pv_tmp: &mut [Atomic<i32>],
 ) {
     let index = ABSOLUTE_POS;
     if index < AIR_CELL_COUNT {
@@ -200,6 +208,7 @@ pub(crate) fn air_clear_kernel(
         temp[index] = AMBIENT_K;
         solid[index] = 0.0f32;
         pv[index].store(0i32);
+        pv_tmp[index].store(0i32);
     }
 }
 
@@ -296,22 +305,52 @@ pub(crate) fn air_pressure_volume_kernel(
     vx: &[f32],
     vy: &[f32],
     vz: &[f32],
-    pv: &mut [Atomic<i32>],
+    solid: &[f32],
+    pv_in: &[i32],
+    pv_out: &mut [i32],
 ) {
     let index = ABSOLUTE_POS;
     if index < AIR_CELL_COUNT {
         let x = index & 63usize;
         let z = (index >> 6usize) & 63usize;
         let y = index >> 12usize;
-        let mut value = pv[index].load();
-        if x < 2usize || x >= 62usize || y < 2usize || y >= 62usize || z < 2usize || z >= 62usize {
-            // Mix(0, pv, 0.8) == pv * 0.2 at the world rim.
-            value = (value as f32 * 0.2f32) as i32;
-        } else {
+        let center = pv_in[index] as f32;
+        // Mix(0, pv, 0.8) == pv * 0.2 at the world rim (`Air.cpp:270-299`).
+        let mut value = (center * 0.2f32) as i32;
+        if x >= 2usize && x < 62usize && y >= 2usize && y < 62usize && z >= 2usize && z < 62usize {
+            // 3D 7-point Gaussian smooth (`Air.cpp:355-376`), substituting the
+            // centre value across blocked cells so localised impulses
+            // (ignitions, explosions) diffuse and dissipate naturally instead
+            // of piling up forever in one cell.
+            let mut n_xm = center;
+            if solid[index - 1usize] < 0.5f32 {
+                n_xm = pv_in[index - 1usize] as f32;
+            }
+            let mut n_xp = center;
+            if solid[index + 1usize] < 0.5f32 {
+                n_xp = pv_in[index + 1usize] as f32;
+            }
+            let mut n_zm = center;
+            if solid[index - STRIDE_Z] < 0.5f32 {
+                n_zm = pv_in[index - STRIDE_Z] as f32;
+            }
+            let mut n_zp = center;
+            if solid[index + STRIDE_Z] < 0.5f32 {
+                n_zp = pv_in[index + STRIDE_Z] as f32;
+            }
+            let mut n_ym = center;
+            if solid[index - STRIDE_Y] < 0.5f32 {
+                n_ym = pv_in[index - STRIDE_Y] as f32;
+            }
+            let mut n_yp = center;
+            if solid[index + STRIDE_Y] < 0.5f32 {
+                n_yp = pv_in[index + STRIDE_Y] as f32;
+            }
+            let smoothed = center * 0.55f32 + (n_xm + n_xp + n_zm + n_zp + n_ym + n_yp) * 0.075f32;
             let dp = (vx[index - 1usize] - vx[index + 1usize])
                 + (vy[index - STRIDE_Y] - vy[index + STRIDE_Y])
                 + (vz[index - STRIDE_Z] - vz[index + STRIDE_Z]);
-            let mixed = value as f32 * 0.9999f32;
+            let mixed = smoothed * 0.9999f32;
             let next = mixed + dp * 0.3f32 * 0.5f32 * (PV_SCALE as f32);
             if next > MAX_PV_Q {
                 value = MAX_PV_Q as i32;
@@ -321,7 +360,7 @@ pub(crate) fn air_pressure_volume_kernel(
                 value = next as i32;
             }
         }
-        pv[index].store(value);
+        pv_out[index] = value;
     }
 }
 
@@ -497,7 +536,13 @@ pub(crate) fn air_advect_kernel(
             let old_y = snapshot[AIR_CELL_COUNT + index];
             let old_z = snapshot[2usize * AIR_CELL_COUNT + index];
 
-            let buoyancy = (local_temp - AMBIENT_K) * BUOYANCY;
+            let mut buoyancy = (local_temp - AMBIENT_K) * BUOYANCY;
+            if buoyancy > MAX_BUOYANCY {
+                buoyancy = MAX_BUOYANCY;
+            }
+            if buoyancy < -MAX_BUOYANCY {
+                buoyancy = -MAX_BUOYANCY;
+            }
 
             let mut next_x = (old_x - grad_x) * DAMPING;
             let mut next_y = (old_y + buoyancy - grad_y) * DAMPING;

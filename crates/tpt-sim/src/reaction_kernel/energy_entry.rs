@@ -407,11 +407,11 @@ pub(crate) fn launch_pair_resolution(
     }
     let cells = (xcells * bufs.config.ycells()) as usize;
     let capacity = bufs.capacity;
-    let (cubes, dim) = launch_grid(slot_count);
+    let (_, dim) = launch_grid(slot_count);
     unsafe {
         pair_resolve_kernel::launch_unchecked(
             &bufs.client,
-            CubeCount::Static(cubes, 1, 1),
+            super::dispatch::sim_grid(bufs, super::dispatch::SIM_SLOT_ENERGY_ENTRY),
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(bufs.gpu_pmap.clone(), pixels),
             BufferArg::from_raw_parts(bufs.gpu_part_ty.clone(), capacity),

@@ -932,6 +932,22 @@ pub(crate) fn reset_gpu_create_queue(bufs: &SimBuffers) {
     }
 }
 
+#[cube(launch_unchecked)]
+#[allow(clippy::manual_div_ceil)]
+fn prepare_create_dispatch_kernel(
+    create_queue: &[Atomic<u32>],
+    dispatch: &mut [u32],
+    cap: u32,
+) {
+    if ABSOLUTE_POS == 0usize {
+        let raw = create_queue[0].load();
+        let clamped = if raw > cap { cap } else { raw };
+        dispatch[0] = (clamped + CUBE_DIM - 1u32) / CUBE_DIM;
+        dispatch[1] = 1u32;
+        dispatch[2] = 1u32;
+    }
+}
+
 /// Allocate and initialise every particle the reaction passes asked for: a
 /// fresh slot for each [`request_create`] record, an in-place reset of the named
 /// slot for each [`request_replace`].
@@ -942,11 +958,20 @@ pub(crate) fn reset_gpu_create_queue(bufs: &SimBuffers) {
 /// `stickman`.
 pub(super) fn drain_gpu_creates(bufs: &SimBuffers, dims: &PassDims) {
     let defaults_len = PT_NUM * tpt_core::elements::SPAWN_DEFAULT_WORDS;
-    let (cubes, dim) = launch_grid(SimBuffers::GPU_CREATE_COUNT);
+    let (_, dim) = launch_grid(SimBuffers::GPU_CREATE_COUNT);
+    let dyn_cubes = CubeCount::Dynamic(bufs.gpu_create_dispatch.clone().binding());
     unsafe {
+        prepare_create_dispatch_kernel::launch_unchecked(
+            &bufs.client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            BufferArg::from_raw_parts(bufs.gpu_create_queue.clone(), CREATE_QUEUE_WORDS),
+            BufferArg::from_raw_parts(bufs.gpu_create_dispatch.clone(), 3),
+            GPU_CREATE_COUNT_U32,
+        );
         create_alloc_kernel::launch_unchecked(
             &bufs.client,
-            CubeCount::Static(cubes, 1, 1),
+            dyn_cubes.clone(),
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(bufs.gpu_create_queue.clone(), CREATE_QUEUE_WORDS),
             BufferArg::from_raw_parts(bufs.gpu_free_slots.clone(), SimBuffers::GPU_SPAWN_COUNT + 2),
@@ -964,7 +989,7 @@ pub(super) fn drain_gpu_creates(bufs: &SimBuffers, dims: &PassDims) {
         );
         create_fields_kernel::launch_unchecked(
             &bufs.client,
-            CubeCount::Static(cubes, 1, 1),
+            dyn_cubes,
             CubeDim::new_1d(dim),
             BufferArg::from_raw_parts(bufs.gpu_create_queue.clone(), CREATE_QUEUE_WORDS),
             BufferArg::from_raw_parts(bufs.gpu_spawn_defaults.clone(), defaults_len),

@@ -72,6 +72,8 @@ pub struct AirState {
     /// TPT `pv` pressure in 1/1024 units, clamped to `±256`
     /// (`Air.cpp:315-327`).
     pub pv: Handle,
+    /// Scratch partner of `pv` for race-free 3D Gaussian smoothing.
+    pv_tmp: Handle,
     /// Number of Jacobi pressure iterations per [`AirState::solve`].
     pub iterations: u32,
     /// Component-major copy of `vx | vy | vz` taken before the advection
@@ -98,6 +100,7 @@ impl AirState {
             t: client.empty(field_bytes),
             solid: client.empty(field_bytes),
             pv: client.empty(field_bytes),
+            pv_tmp: client.empty(field_bytes),
             iterations: AIR_JACOBI_ITERATIONS,
             snapshot: client.empty(SNAPSHOT_WORDS * size_of::<u32>()),
         };
@@ -120,6 +123,7 @@ impl AirState {
                 BufferArg::from_raw_parts(self.t.clone(), FIELD_WORDS),
                 BufferArg::from_raw_parts(self.solid.clone(), FIELD_WORDS),
                 BufferArg::from_raw_parts(self.pv.clone(), FIELD_WORDS),
+                BufferArg::from_raw_parts(self.pv_tmp.clone(), FIELD_WORDS),
             );
         }
     }
@@ -161,14 +165,15 @@ impl AirState {
     /// `bufs` only supplies the client that owns the device. `sim_list` and
     /// `sim_count` are accepted to keep the pass signature uniform with
     /// [`AirState::gather`] and are deliberately not consumed.
-    pub fn solve(&self, bufs: &Voxel3dBuffers, _sim_list: &Handle, _sim_count: &Handle) {
+    pub fn solve(&mut self, bufs: &Voxel3dBuffers, _sim_list: &Handle, _sim_count: &Handle) {
         let client = &bufs.client;
         let cubes = CubeCount::Static(AIR_WORKGROUPS as u32, 1, 1);
         let threads = CubeDim::new_1d(AIR_THREADS as u32);
 
-        // 0. TPT pressure from the previous tick's velocity field
-        //    (`Air.cpp:315-327`). Element impulses are added atomically by the
-        //    reaction/blast passes and survive into this update.
+        // 0. TPT pressure smoothing + divergence update from the previous
+        //    tick's velocity field (`Air.cpp:315-376`). Element impulses are
+        //    added atomically by the reaction/blast passes and diffuse outward
+        //    through the double-buffered swap.
         unsafe {
             air_pressure_volume_kernel::launch_unchecked(
                 client,
@@ -177,9 +182,12 @@ impl AirState {
                 BufferArg::from_raw_parts(self.vx.clone(), FIELD_WORDS),
                 BufferArg::from_raw_parts(self.vy.clone(), FIELD_WORDS),
                 BufferArg::from_raw_parts(self.vz.clone(), FIELD_WORDS),
+                BufferArg::from_raw_parts(self.solid.clone(), FIELD_WORDS),
                 BufferArg::from_raw_parts(self.pv.clone(), FIELD_WORDS),
+                BufferArg::from_raw_parts(self.pv_tmp.clone(), FIELD_WORDS),
             );
         }
+        core::mem::swap(&mut self.pv, &mut self.pv_tmp);
 
         // 1. Freeze the velocities the advection step reads.
         unsafe {

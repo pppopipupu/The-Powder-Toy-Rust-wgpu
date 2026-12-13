@@ -154,6 +154,8 @@ pub struct SceneBinding {
     pub bind_group: wgpu::BindGroup,
     /// Storage buffers bound by this group, always [`STORAGE_BUFFER_BINDINGS`].
     pub storage_buffers: usize,
+    /// Underlying `(buffer, offset, size)` keys used to reuse the bind group.
+    keys: Vec<(wgpu::Buffer, u64, u64)>,
 }
 
 /// Creates the scene bind-group layout (seven storages plus the uniform).
@@ -310,6 +312,14 @@ pub fn create_scene_bind_group(
         resources.push(managed);
     }
 
+    let keys: Vec<(wgpu::Buffer, u64, u64)> = resources
+        .iter()
+        .map(|managed| {
+            let resource = managed.resource();
+            (resource.buffer.clone(), resource.offset, resource.size)
+        })
+        .collect();
+
     let mut entries: Vec<wgpu::BindGroupEntry<'_>> = resources
         .iter()
         .enumerate()
@@ -344,7 +354,115 @@ pub fn create_scene_bind_group(
     Ok(SceneBinding {
         bind_group,
         storage_buffers: STORAGE_BUFFER_BINDINGS,
+        keys,
     })
+}
+
+/// Refreshes `cached` only when one of the 7 CubeCL storage buffers changes
+/// identity, offset, or size, avoiding per-frame `create_bind_group` churn.
+pub fn refresh_scene_bind_group<'a>(
+    cached: &'a mut Option<SceneBinding>,
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    world: &Voxel3dBuffers,
+    palette: &Handle,
+    rigid: &RigidRenderBuffers,
+) -> Result<&'a SceneBinding, String> {
+    let handles = [
+        &world.voxel_a,
+        &world.leaf_masks,
+        &world.coarse_masks,
+        palette,
+        &rigid.body_desc,
+        &rigid.body_voxels,
+        &rigid.body_masks,
+    ];
+    let alignment = u64::from(device.limits().min_storage_buffer_offset_alignment).max(1);
+    let mut resources = Vec::with_capacity(STORAGE_BUFFER_BINDINGS);
+    for (binding, handle) in handles.iter().enumerate() {
+        let managed = world
+            .client
+            .get_resource::<WgpuServer<AutoCompiler>>((*handle).clone())
+            .map_err(|error| {
+                format!("failed to acquire CubeCL buffer {binding} for the 3D renderer: {error:?}")
+            })?;
+        {
+            let resource = managed.resource();
+            if resource.offset % alignment != 0 {
+                return Err(format!(
+                    "CubeCL buffer {binding} has offset {} which is not aligned to the device's {alignment}-byte storage-buffer offset alignment",
+                    resource.offset,
+                ));
+            }
+            if resource.size < 4 {
+                return Err(format!(
+                    "CubeCL buffer {binding} exposes only {} bytes",
+                    resource.size,
+                ));
+            }
+        }
+        resources.push(managed);
+    }
+
+    let matches = cached.as_ref().is_some_and(|existing| {
+        existing.keys.len() == resources.len()
+            && existing
+                .keys
+                .iter()
+                .zip(resources.iter())
+                .all(|((buf, off, sz), managed)| {
+                    let r = managed.resource();
+                    *buf == r.buffer && *off == r.offset && *sz == r.size
+                })
+    });
+
+    if !matches {
+        let keys: Vec<(wgpu::Buffer, u64, u64)> = resources
+            .iter()
+            .map(|managed| {
+                let r = managed.resource();
+                (r.buffer.clone(), r.offset, r.size)
+            })
+            .collect();
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = resources
+            .iter()
+            .enumerate()
+            .map(|(binding, managed)| {
+                let r = managed.resource();
+                wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &r.buffer,
+                        offset: r.offset,
+                        size: NonZeroU64::new(r.size),
+                    }),
+                }
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: UNIFORM_BINDING,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: uniform,
+                offset: 0,
+                size: NonZeroU64::new(size_of::<SceneUniforms>() as u64),
+            }),
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tpt-render3d-scene"),
+            layout,
+            entries: &entries,
+        });
+        *cached = Some(SceneBinding {
+            bind_group,
+            storage_buffers: STORAGE_BUFFER_BINDINGS,
+            keys,
+        });
+    }
+
+    Ok(cached
+        .as_ref()
+        .expect("scene bind group was populated above"))
 }
 
 #[cfg(test)]

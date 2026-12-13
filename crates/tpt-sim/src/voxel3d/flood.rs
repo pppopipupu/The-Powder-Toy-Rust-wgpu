@@ -60,50 +60,41 @@ fn flood_kernel(
     tick: u32,
 ) {
     if CUBE_POS_X == 0u32 && UNIT_POS_X == 0u32 {
-        let seed_count = flood_state[1].load();
-        let mut keep = seed_u32(tick, 0u32);
-        let mut b = seed_u32(tick, 0u32);
-        while b < seed_count {
-            let index = flood_queue[b as usize];
-            let word = voxel_a[index as usize];
-            let ty = word & C_TY_MASK;
-            let stage = aux_tmp[index as usize];
-            let stamp = aux_tmp2[index as usize];
-            if ty == C_PT_BANG && stage == 1i32 && stamp != tick as i32 {
-                // Compact the seed list in place, then leave room for the BFS
-                // work list after it.
-                flood_queue[keep as usize] = index;
-                keep = keep + 1u32;
-            } else if ty == C_PT_BANG && stage == 1i32 {
-                // Triggered this tick: process it on the next tick so the
-                // stage machine keeps TPT's three-update delay.
-                flood_queue[keep as usize] = index;
-                keep = keep + 1u32;
-            }
-            b = b + 1u32;
+        let mut seed_count = flood_state[1].load();
+        if seed_count > CAPACITY {
+            seed_count = CAPACITY;
         }
-
+        // Partition seeds: ready seeds (stamped on an earlier tick) are flooded
+        // now; seeds stamped on this tick are compacted into [0, keep_next) so
+        // stage 1 -> 2 preserves TPT's one-tick delay (`BANG.cpp`).
         let mut tail = seed_count;
         let mut head = seed_count;
-        // The compacted seed list is [0, keep); BFS appends from seed_count.
-        // Walk the kept seeds and enqueue each connected component.
-        let mut si = seed_u32(tick, 0u32);
-        while si < keep {
-            let seed_index = flood_queue[si as usize];
+        let mut keep_next = seed_u32(tick, 0u32);
+        let mut b = seed_u32(tick, 0u32);
+        while b < seed_count {
+            let seed_index = flood_queue[b as usize];
             let word = voxel_a[seed_index as usize];
-            if (word & C_TY_MASK) == C_PT_BANG && aux_tmp[seed_index as usize] == 1i32 {
-                let bit = mark_bit(seed_index);
-                let old = flood_marks[(seed_index >> 5u32) as usize].fetch_or(bit);
-                if (old & bit) == 0u32 {
-                    if tail < CAPACITY {
-                        flood_queue[tail as usize] = seed_index;
-                        tail = tail + 1u32;
+            let ty = word & C_TY_MASK;
+            let stage = aux_tmp[seed_index as usize];
+            let stamp = aux_tmp2[seed_index as usize];
+            if ty == C_PT_BANG && stage == 1i32 {
+                if stamp != tick as i32 {
+                    let bit = mark_bit(seed_index);
+                    let old = flood_marks[(seed_index >> 5u32) as usize].fetch_or(bit);
+                    if (old & bit) == 0u32 {
+                        if tail < CAPACITY {
+                            flood_queue[tail as usize] = seed_index;
+                            tail = tail + 1u32;
+                        }
+                        // FloodParts sets tmp = 2 on every connected BANG.
+                        aux_tmp[seed_index as usize] = 2i32;
                     }
-                    // FloodParts sets tmp = 2 on every connected BANG.
-                    aux_tmp[seed_index as usize] = 2i32;
+                } else {
+                    flood_queue[keep_next as usize] = seed_index;
+                    keep_next = keep_next + 1u32;
                 }
             }
-            si = si + 1u32;
+            b = b + 1u32;
         }
 
         while head < tail {
@@ -154,7 +145,7 @@ fn flood_kernel(
         }
         let _ = C_LIFE_SHIFT;
         flood_state[0].store(0u32);
-        flood_state[1].store(keep);
+        flood_state[1].store(keep_next);
     }
 }
 

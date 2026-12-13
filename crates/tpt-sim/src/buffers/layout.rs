@@ -68,6 +68,7 @@ impl SimBuffers {
             host_air_dirty: true,
             host_walls_dirty: true,
             host_wall_state_dirty: true,
+            has_walls: false,
             gpu_dirty: false,
             gpu_particles_dirty: false,
             gpu_maps_dirty: false,
@@ -208,6 +209,7 @@ impl SimBuffers {
             // wireless & stickmen.
             gpu_free_slots: grid.free_slots,
             gpu_live_count: grid.live_count,
+            gpu_probe_out: grid.probe_out,
             gpu_crystal_requests: grid.crystal_requests,
             gpu_emap_gate: grid.emap_gate,
             gpu_edit_points: grid.edit_points,
@@ -216,6 +218,7 @@ impl SimBuffers {
             gpu_photon_mask: grid.photon_mask,
             move_tables_stale: true,
             gpu_create_queue: grid.create_queue,
+            gpu_create_dispatch: grid.create_dispatch,
             gpu_flood_queue: grid.flood_queue,
             gpu_flood_counters: grid.flood_counters,
             gpu_flood_marks: grid.flood_marks,
@@ -371,6 +374,10 @@ impl SimBuffers {
 
     /// Re-create every device buffer for a new canvas size and drop all state.
     pub fn resize(&mut self, xres: u32, yres: u32) {
+        // Flush deferred CubeCL launches before replacing handles: `CubeCount::Dynamic`
+        // stores a raw binding without pinning the underlying `Handle`, so dropping an
+        // indirect-dispatch buffer while tasks are still queued panics on flush.
+        let _ = self.client.flush();
         let cell = CELL;
         let nx = (xres.max(64) / cell) * cell;
         let ny = (yres.max(64) / cell) * cell;
@@ -560,38 +567,48 @@ impl SimBuffers {
     /// Zero the device-resident portal, wireless, stickman, device-allocator and
     /// creation-queue SoA buffers.
     pub fn reset_device_soa(&mut self) {
+        // Flush deferred CubeCL launches before modifying or replacing handles
+        // referenced by `CubeCount::Dynamic` indirect dispatches (`gpu_sim_dispatch`,
+        // `gpu_create_dispatch`, `gpu_render_ctrl`).
+        let _ = self.client.flush();
+        let zero_in_place = |handle: &Handle, words: usize| {
+            self.client.write(handle, Bytes::from_elems(vec![0u32; words]));
+        };
         let free_words = Self::GPU_SPAWN_COUNT + 2;
-        self.gpu_free_slots = alloc_zeroed(&self.client, free_words);
-        self.gpu_live_count = alloc_zeroed(&self.client, 1);
-        self.gpu_crystal_requests =
-            alloc_zeroed(&self.client, crate::crystal_spawn::CRYSTAL_REQUEST_WORDS);
-        self.gpu_emap_gate = alloc_zeroed(&self.client, 1);
-        self.gpu_edit_points = alloc_zeroed(&self.client, Self::EDIT_POINT_CAPACITY);
-        self.gpu_edit_rolls = alloc_zeroed(&self.client, Self::tool_rolls_capacity());
-        self.gpu_move_lut = self
-            .client
-            .empty(crate::move_kernel::build_move_lut_len() * WORD);
-        self.gpu_photon_mask = self
-            .client
-            .empty(crate::move_kernel::photon_mask_len() * WORD);
+        zero_in_place(&self.gpu_free_slots, free_words);
+        zero_in_place(&self.gpu_live_count, 1);
+        zero_in_place(
+            &self.gpu_crystal_requests,
+            crate::crystal_spawn::CRYSTAL_REQUEST_WORDS,
+        );
+        zero_in_place(&self.gpu_emap_gate, 1);
+        zero_in_place(&self.gpu_edit_points, Self::EDIT_POINT_CAPACITY);
+        zero_in_place(&self.gpu_edit_rolls, Self::tool_rolls_capacity());
         self.move_tables_stale = true;
-        self.gpu_create_queue = alloc_zeroed(
-            &self.client,
+        zero_in_place(
+            &self.gpu_create_queue,
             Self::GPU_CREATE_COUNT * Self::CREATE_WORDS + 1,
         );
+        zero_in_place(&self.gpu_create_dispatch, 3);
         let flood_pixels = self.config.num_pixels().max(1);
         self.gpu_flood_queue = alloc_zeroed(&self.client, flood_pixels);
-        self.gpu_flood_counters = alloc_zeroed(&self.client, 2);
+        zero_in_place(&self.gpu_flood_counters, 2);
         self.gpu_flood_marks = alloc_zeroed(&self.client, flood_pixels);
-        self.gpu_portal_ty = alloc_zeroed(&self.client, PORTAL_CAPACITY);
-        self.gpu_portal_data = alloc_zeroed(&self.client, PORTAL_CAPACITY * PORTAL_WORDS);
-        self.gpu_wireless = alloc_zeroed(&self.client, PORTAL_CHANNELS * 2);
-        self.gpu_stkm_legs = alloc_zeroed(&self.client, STKM_SLOTS * STKM_LEGS_STRIDE);
-        self.gpu_stkm_accs = alloc_zeroed(&self.client, STKM_SLOTS * STKM_ACCS_STRIDE);
-        self.gpu_stkm_meta = alloc_zeroed(&self.client, STKM_SLOTS * STKM_META_STRIDE);
-        self.gpu_render_ctrl = alloc_zeroed(&self.client, crate::render_kernel::RENDER_CTRL_WORDS);
-        self.gpu_elem_mask = alloc_zeroed(&self.client, 8);
-        self.gpu_sim_dispatch = alloc_zeroed(&self.client, crate::reaction_kernel::SIM_DISPATCH_WORDS);
+        zero_in_place(&self.gpu_portal_ty, PORTAL_CAPACITY);
+        zero_in_place(&self.gpu_portal_data, PORTAL_CAPACITY * PORTAL_WORDS);
+        zero_in_place(&self.gpu_wireless, PORTAL_CHANNELS * 2);
+        zero_in_place(&self.gpu_stkm_legs, STKM_SLOTS * STKM_LEGS_STRIDE);
+        zero_in_place(&self.gpu_stkm_accs, STKM_SLOTS * STKM_ACCS_STRIDE);
+        zero_in_place(&self.gpu_stkm_meta, STKM_SLOTS * STKM_META_STRIDE);
+        zero_in_place(
+            &self.gpu_render_ctrl,
+            crate::render_kernel::RENDER_CTRL_WORDS,
+        );
+        zero_in_place(&self.gpu_elem_mask, 8);
+        zero_in_place(
+            &self.gpu_sim_dispatch,
+            crate::reaction_kernel::SIM_DISPATCH_WORDS,
+        );
         self.gpu_spawn_used = false;
     }
 
@@ -622,6 +639,7 @@ impl SimBuffers {
 
     /// Reallocate every particle-sized buffer at `new_capacity`, keeping data.
     fn reallocate_particle_pool(&mut self, new_capacity: usize) {
+        let _ = self.client.flush();
         self.part_ty.resize(new_capacity, PT_NONE);
         self.part_life.resize(new_capacity, 0);
         self.part_ctype.resize(new_capacity, 0);
@@ -856,6 +874,7 @@ struct GridHandles {
     water_winner: Handle,
     free_slots: Handle,
     live_count: Handle,
+    probe_out: Handle,
     crystal_requests: Handle,
     emap_gate: Handle,
     edit_points: Handle,
@@ -863,6 +882,7 @@ struct GridHandles {
     move_lut: Handle,
     photon_mask: Handle,
     create_queue: Handle,
+    create_dispatch: Handle,
     flood_queue: Handle,
     flood_counters: Handle,
     flood_marks: Handle,
@@ -925,6 +945,7 @@ impl GridHandles {
             water_winner: client.empty(pixel_bytes),
             free_slots: alloc_zeroed(client, SimBuffers::GPU_SPAWN_COUNT + 2),
             live_count: alloc_zeroed(client, 1),
+            probe_out: alloc_zeroed(client, crate::live_count::PROBE_OUT_WORDS),
             crystal_requests: alloc_zeroed(client, crate::crystal_spawn::CRYSTAL_REQUEST_WORDS),
             emap_gate: alloc_zeroed(client, 1),
             edit_points: alloc_zeroed(client, SimBuffers::EDIT_POINT_CAPACITY),
@@ -935,6 +956,7 @@ impl GridHandles {
                 client,
                 SimBuffers::GPU_CREATE_COUNT * SimBuffers::CREATE_WORDS + 1,
             ),
+            create_dispatch: alloc_zeroed(client, 3),
             flood_queue: alloc_zeroed(client, num_pixels),
             flood_counters: alloc_zeroed(client, 2),
             flood_marks: alloc_zeroed(client, num_pixels),
