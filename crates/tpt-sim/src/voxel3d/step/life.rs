@@ -15,7 +15,9 @@
 use cubecl::prelude::*;
 
 use super::super::Voxel3dBuffers;
+use super::super::edit::create_fields;
 use super::super::engine::Voxel3dEngine;
+use super::energy::is_energy;
 use super::{
     C_BRICK_COUNT, C_ELEM_TPT_PROPS, C_ELEM_WORDS, C_LIFE_MASK, C_LIFE_SHIFT, C_TPT_LIFE_DEC,
     C_TPT_LIFE_KILL, C_TPT_LIFE_KILL_DEC, C_TY_MASK, seed_u32,
@@ -48,7 +50,22 @@ fn life_kernel(
     if ty != 0u32 {
         let base = (ty as usize) * C_ELEM_WORDS;
         let props = table[base + C_ELEM_TPT_PROPS];
-        let life = (word >> C_LIFE_SHIFT) & C_LIFE_MASK;
+        let mut life = (word >> C_LIFE_SHIFT) & C_LIFE_MASK;
+        let mut flight = seed_u32(index, 0u32);
+        if is_energy(ty) {
+            flight = aux_tmp3[index as usize] as u32;
+            // Legacy 3D saves used tmp2=0..5 for axis directions and tmp3
+            // as a boolean. These codes cannot encode a valid Q11 launch.
+            if (aux_tmp2[index as usize] as u32) <= 5u32 && flight <= 1u32 {
+                let (_, velocity, initial) = create_fields(index, word, 0i32, 0i32, 0u32);
+                aux_tmp2[index as usize] = velocity as i32;
+                flight = initial;
+                if life > 0u32 && life < C_LIFE_MASK {
+                    flight = life;
+                }
+            }
+            life = flight & 0xFFFFu32;
+        }
         let mut dead = seed_u32(index, 0u32);
         let mut next_life = seed_u32(index, life);
         if (props & C_TPT_LIFE_DEC) != 0u32 && life > 0u32 {
@@ -66,6 +83,12 @@ fn life_kernel(
             aux_tmp2[index as usize] = 0i32;
             aux_tmp3[index as usize] = 0i32;
         } else if next_life != life {
+            if is_energy(ty) {
+                aux_tmp3[index as usize] = ((flight & 0xFFFF_0000u32) | next_life) as i32;
+                if next_life > C_LIFE_MASK {
+                    next_life = C_LIFE_MASK;
+                }
+            }
             voxel_a[index as usize] =
                 (word & !(C_LIFE_MASK << C_LIFE_SHIFT)) | (next_life << C_LIFE_SHIFT);
         }

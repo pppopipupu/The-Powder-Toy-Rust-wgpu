@@ -44,7 +44,7 @@ use super::super::engine::Voxel3dEngine;
 use super::super::gravity::NEWTON_SCALE;
 use super::{
     C_BRICK_COUNT, C_ELEM_FLAGS, C_ELEM_WORDS, C_FLAG_FIRE, C_FLAG_GAS, C_FLAG_LIQUID,
-    C_FLAG_LOOSE, C_NONE, C_PT_NEUT, C_PT_PHOT, C_TY_MASK, C_WORLD_DIM, brick_bit, brick_of_index,
+    C_FLAG_LOOSE, C_NONE, C_TY_MASK, C_WORLD_DIM, brick_bit, brick_of_index, energy::is_energy,
     fabsf, hash_u32, mark_brick_bits, mix_index, seed_i32, seed_u32,
 };
 
@@ -64,7 +64,7 @@ const _: () = assert!(MAX_RANK < 0x80u32);
 
 /// Whether `brick` is in this tick's simulation set.
 #[cube]
-fn sim_has(sim_bits: &[u32], brick: u32) -> u32 {
+pub(super) fn sim_has(sim_bits: &[u32], brick: u32) -> u32 {
     let (word, bit) = brick_bit(brick);
     let mut out = seed_u32(brick, 0u32);
     if (sim_bits[word as usize] & bit) != 0u32 {
@@ -87,10 +87,10 @@ fn target_word(voxel_a: &mut [u32], voxel_b: &[u32], sim_bits: &[u32], dest: u32
 }
 
 /// TPT `EdgeMode` discriminants used by the kernels.
-const EDGE_VOID: u32 = 0;
+pub(super) const EDGE_VOID: u32 = 0;
 const EDGE_LOOP: u32 = 2;
 /// Claim sentinel that removes a voxel which tried to leave a void world.
-const C_VOID_KILL: u32 = 0xFFFF_FFFEu32;
+pub(super) const C_VOID_KILL: u32 = 0xFFFF_FFFEu32;
 
 /// Wraps one axis into `0..C_WORLD_DIM` for `EDGE_LOOP`.
 #[cube]
@@ -112,7 +112,7 @@ fn wrap_axis(value: i32) -> u32 {
 /// it with [`C_NONE`]. The void departure itself is decided by
 /// [`leaves_world`] before the fallbacks run.
 #[cube]
-fn offset_index(index: u32, dx: i32, dy: i32, dz: i32, edge_mode: u32) -> u32 {
+pub(super) fn offset_index(index: u32, dx: i32, dy: i32, dz: i32, edge_mode: u32) -> u32 {
     let x = (index & 255u32) as i32 + dx;
     let z = ((index >> 8u32) & 255u32) as i32 + dz;
     let y = ((index >> 16u32) & 255u32) as i32 + dy;
@@ -520,15 +520,17 @@ fn claim_kernel(
     let ty = word & C_TY_MASK;
     if ty != 0u32 {
         let flags = table[(ty as usize) * C_ELEM_WORDS + C_ELEM_FLAGS];
-        // PHOT/NEUT are `TYPE_ENERGY` in C++ and move by their own velocity
-        // update (`Simulation.cpp:2951-2957`), not through the powder/liquid
-        // gravity path; [`super::radioactive`] advances them one voxel per
-        // tick along their stored direction.
-        if (flags & C_FLAG_LOOSE) != 0u32 && ty != C_PT_PHOT && ty != C_PT_NEUT {
-            let dest = choose_dest(
-                voxel_a, voxel_b, sim_bits, grav_fx, grav_fy, grav_fz, index, ty, flags, gx, gy,
-                gz, tick, edge_mode,
-            );
+        if (flags & C_FLAG_LOOSE) != 0u32 || is_energy(ty) {
+            // Simulation.cpp: velocity-driven energy uses the same destination
+            // arbitration as matter. A losing ray retains its source voxel.
+            let dest = if is_energy(ty) {
+                voxel_a[index as usize]
+            } else {
+                choose_dest(
+                    voxel_a, voxel_b, sim_bits, grav_fx, grav_fy, grav_fz, index, ty, flags, gx,
+                    gy, gz, tick, edge_mode,
+                )
+            };
             if dest == C_VOID_KILL {
                 claim[index as usize].store(C_VOID_KILL);
             } else if dest != C_NONE {
@@ -582,11 +584,17 @@ fn commit_kernel(
     if ty != 0u32 {
         let flags = table[(ty as usize) * C_ELEM_WORDS + C_ELEM_FLAGS];
         // See [`claim_kernel`]: energy voxels keep their own movement model.
-        if (flags & C_FLAG_LOOSE) != 0u32 && ty != C_PT_PHOT && ty != C_PT_NEUT {
-            let dest = choose_dest(
-                voxel_a, voxel_b, sim_bits, grav_fx, grav_fy, grav_fz, index, ty, flags, gx, gy,
-                gz, tick, edge_mode,
-            );
+        if (flags & C_FLAG_LOOSE) != 0u32 || is_energy(ty) {
+            // Simulation.cpp: velocity-driven energy uses the same destination
+            // arbitration as matter. A losing ray retains its source voxel.
+            let dest = if is_energy(ty) {
+                voxel_a[index as usize]
+            } else {
+                choose_dest(
+                    voxel_a, voxel_b, sim_bits, grav_fx, grav_fy, grav_fz, index, ty, flags, gx,
+                    gy, gz, tick, edge_mode,
+                )
+            };
             if dest == C_VOID_KILL {
                 voxel_a[index as usize] = 0u32;
                 moved = 1u32;

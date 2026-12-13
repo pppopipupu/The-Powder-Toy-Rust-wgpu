@@ -209,10 +209,9 @@ impl Voxel3dEngine {
 
         step::life::apply(self);
         step::reaction::thermal(self);
-        // SC_SPECIAL and the nuclear pass both write self state in place and
-        // queue neighbour edits, exactly like `Simulation.cpp`'s element loop
-        // (C++ element pass runs before movement). Gamma/nuclear and special
-        // elements run before movement so their self changes move this tick.
+        // Simulation.cpp updates elements before movement. Keep all self edits
+        // in the thermal output B until movement commits B to A. Both passes
+        // queue neighbour edits for the mutation drain.
         step::radioactive::apply(self);
         step::special::apply(self);
         gravity::gather(self);
@@ -346,12 +345,13 @@ impl Voxel3dEngine {
             fields.tmp = defaults.tmp;
             fields.tmp2 = defaults.tmp2;
             fields.tmp3 = defaults.tmp3;
-            fields.hook = match defaults.random_life {
-                1 => HOOK_FIRE,
-                2 => HOOK_PLSM,
-                3 => HOOK_LAVA,
-                _ => 0,
-            };
+            fields.hook = ((self.tick as u32) << 8)
+                | match defaults.random_life {
+                    1 => HOOK_FIRE,
+                    2 => HOOK_PLSM,
+                    3 => HOOK_LAVA,
+                    _ => 0,
+                };
         } else {
             fields.word = self.spawn_word(ty);
         }

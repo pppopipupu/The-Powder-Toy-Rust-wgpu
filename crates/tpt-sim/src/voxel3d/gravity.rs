@@ -124,7 +124,7 @@ fn gravity_clear_kernel(mass: &mut [Atomic<i32>]) {
 /// (`Air::gather`) and obeying the active-brick dispatch rule.
 #[cube(launch_unchecked)]
 fn gravity_gather_kernel(
-    voxel_a: &[u32],
+    voxel_b: &[u32],
     aux_tmp: &[i32],
     sim_list: &[u32],
     mass: &mut [Atomic<i32>],
@@ -153,7 +153,7 @@ fn gravity_gather_kernel(
                 let y = base_y + local_y;
                 let z = base_z + local_z;
                 let index = (y << 16u32) | (z << 8u32) | x;
-                let word = voxel_a[index as usize];
+                let word = voxel_b[index as usize];
                 let ty = word & C_TY_MASK;
                 if ty != 0u32 {
                     let life = (word >> 24u32) & 0xFFu32;
@@ -353,7 +353,7 @@ pub(crate) fn gather(engine: &Voxel3dEngine) {
             &engine.client,
             CubeCount::Dynamic(bufs.sim_count.clone().binding()),
             CubeDim::new_1d(8),
-            BufferArg::from_raw_parts(bufs.voxel_a.clone(), VOXEL_COUNT),
+            BufferArg::from_raw_parts(bufs.voxel_b.clone(), VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.aux_tmp.clone(), VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.sim_list.clone(), super::step::C_BRICK_COUNT as usize),
             BufferArg::from_raw_parts(bufs.grav_mass.clone(), GRAV_CELLS as usize),

@@ -92,6 +92,10 @@ pub struct VoxelElementGpu {
     /// `GPU_ELEMENT_ROWS * GPU_ELEMENT_WORDS` `u32` words, indexed by element
     /// id. Float fields are `f32::to_bits` values.
     pub table: Handle,
+    /// Simulation.cpp:3044 uses the destination's PhotonReflectWavelengths.
+    pub(crate) reflect: Handle,
+    /// Simulation.cpp::create_part DefaultProperties for device-side creation.
+    pub(crate) defaults: Handle,
     /// `GPU_ELEMENT_ROWS` `vec4<f32>` entries (`r, g, b, a`).
     pub palette: Handle,
 }
@@ -101,13 +105,46 @@ impl VoxelElementGpu {
     pub fn new(client: Client) -> Self {
         let table = tpt_core::voxel3d::gpu_table();
         let palette = tpt_core::voxel3d::gpu_palette();
+        let registry = tpt_core::elements::ElementRegistry::new_default();
+        let mut reflect = [0u32; GPU_ELEMENT_ROWS];
+        for elem in &tpt_core::voxel3d::VOXEL_ELEMENTS {
+            reflect[elem.id as usize] = registry.get(elem.id).photon_reflect;
+        }
         debug_assert_eq!(table.len(), GPU_ELEMENT_ROWS * GPU_ELEMENT_WORDS);
         debug_assert_eq!(palette.len(), GPU_PALETTE_FLOATS);
         Self {
+            reflect: client.create_from_slice(bytemuck::cast_slice(&reflect)),
+            defaults: client.create_from_slice(bytemuck::cast_slice(&creation_table())),
             table: client.create_from_slice(bytemuck::cast_slice(&table)),
             palette: client.create_from_slice(bytemuck::cast_slice(&palette)),
         }
     }
+}
+
+/// Keep the render table stride unchanged. Each row contains the packed
+/// voxel, ctype, tmp, tmp2, tmp3 and the Create hook selector.
+pub(crate) const CREATE_WORDS: usize = 6;
+fn creation_table() -> Vec<u32> {
+    use tpt_core::voxel3d::{spawn_defaults, temp_to_q};
+    let mut rows = vec![0; GPU_ELEMENT_ROWS * CREATE_WORDS];
+    for (ty, row) in rows
+        .as_chunks_mut::<CREATE_WORDS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if let Some(d) = spawn_defaults(ty as u32) {
+            row.copy_from_slice(&[
+                ty as u32 | (u32::from(temp_to_q(d.temp_k)) << 8) | (d.life.min(255) << 24),
+                d.ctype,
+                d.tmp as u32,
+                d.tmp2 as u32,
+                d.tmp3 as u32,
+                d.random_life,
+            ]);
+        }
+    }
+    rows
 }
 
 /// Temperature a newly painted `ty` voxel starts at.
@@ -163,6 +200,32 @@ mod tests {
     use super::*;
     use tpt_core::constants::{PT_SAND, PT_SNOW, PT_STNE};
     use tpt_core::voxel3d::{VOXEL_ELEMENTS, element};
+
+    #[test]
+    fn device_creation_preserves_element_defaults() {
+        let rows = creation_table();
+        for elem in VOXEL_ELEMENTS.iter() {
+            let d = tpt_core::voxel3d::spawn_defaults(elem.id).unwrap();
+            let base = elem.id as usize * CREATE_WORDS;
+            let row = &rows[base..base + CREATE_WORDS];
+            assert_eq!(row[0] & 255, elem.id);
+            assert_eq!(
+                (row[0] >> 8) & 65535,
+                u32::from(tpt_core::voxel3d::temp_to_q(d.temp_k))
+            );
+            assert_eq!(row[0] >> 24, d.life.min(255));
+            assert_eq!(
+                &row[1..],
+                &[
+                    d.ctype,
+                    d.tmp as u32,
+                    d.tmp2 as u32,
+                    d.tmp3 as u32,
+                    d.random_life
+                ]
+            );
+        }
+    }
 
     #[test]
     fn every_spawn_temperature_stays_inside_its_own_transitions() {

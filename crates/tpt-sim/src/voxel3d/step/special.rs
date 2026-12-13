@@ -1,9 +1,8 @@
 //! 3D `SC_SPECIAL` elements: VOID, CLNE, DEST, AMTR, EXOT, SING, WARP and the
 //! gravity-element bookkeeping (`GRVT`, `GBMB`, `GPMP`).
 //!
-//! Every branch is a literal port of the C++ update named in its comment. The
-//! pass runs after the movement commit, so self writes go straight into
-//! `voxel_a`; neighbour writes append to the mutation queue and are applied by
+//! This pass runs before the movement commit. Self writes go straight into
+//! `voxel_b`; neighbour writes append to the mutation queue and are applied by
 //! [`super::super::mutation`] before the mask rebuild.
 //!
 //! # Grid adaptations (documented, no invented mechanics)
@@ -12,17 +11,40 @@
 //!   `3³`/`5³` box, so a diagonal neighbour is a neighbour too.
 //! * `SING`'s pop spawns up to 3019 energy particles in one cell because C++
 //!   keeps energy particles in a separate layer. A voxel grid has one particle
-//!   per cell, so the spawn count is capped at the 27 cells around the
+//!   per cell, so the spawn count is capped at 64 requests around the
 //!   singularity and each created particle occupies its own cell.
 //! * `DEST`'s `DEUT`, `EXOT`'s `PROT`/`VIBR`/`TTAN`/`GOLD` and `WARP`'s `ELEC`
 //!   branch are omitted because those elements are not in the 59-row table.
 //! * `EXOT`'s life is a full-range `int` in C++ (`EXOT.cpp:48,78,104,127,134`:
 //!   1000 on `Create`, 1500 after the neighbour reaction, and the `> 1337` /
-//!   `< 1001` tests), which the 8-bit word field cannot hold. Every other
-//!   element keeps the packed 8-bit counter; `EXOT` stores its life in the
-//!   `tmp3` slot (`aux_tmp3`), a field `EXOT.cpp` never reads.
+//!   `< 1001` tests). Like energy particles, `EXOT` stores its life in
+//!   `aux_tmp3`, a field `EXOT.cpp` never reads.
 
+use super::super::edit::create_fields;
+use super::energy::{is_energy, launch_velocity, velocity};
 use cubecl::prelude::*;
+const CREATE_STRIDE: usize = 6;
+const _: () = assert!(CREATE_STRIDE == super::super::elements::CREATE_WORDS);
+
+/// CLNE.cpp and EXOT.cpp both call Simulation.cpp::create_part.
+#[cube]
+fn create_part(defaults: &[u32], ty: u32, index: u32, tick: u32) -> (u32, u32, i32, i32, i32) {
+    let base = ty as usize * CREATE_STRIDE;
+    let (word, tmp2, tmp3) = create_fields(
+        index,
+        defaults[base],
+        defaults[base + 3usize] as i32,
+        defaults[base + 4usize] as i32,
+        defaults[base + 5usize] | (tick << 8u32),
+    );
+    (
+        word,
+        defaults[base + 1usize],
+        defaults[base + 2usize] as i32,
+        tmp2 as i32,
+        tmp3 as i32,
+    )
+}
 
 use super::super::Voxel3dBuffers;
 use super::super::engine::Voxel3dEngine;
@@ -51,8 +73,7 @@ const PV_SCALE_F: f32 = 1024.0;
 const MAX_PRESSURE: f32 = 256.0;
 /// `CFDS = 4 / CELL` with `CELL = 4`.
 const CFDS: f32 = 1.0;
-/// Temperature of a freshly created particle (`Element.cpp:54`).
-const DEFAULT_TEMP_K: f32 = 295.15;
+
 /// Photon default life (`PHOT.cpp:50`).
 const PHOT_LIFE: u32 = 680;
 /// Photon wavelength mask (`PHOT.cpp:51`).
@@ -157,7 +178,8 @@ fn is_solid(table: &[u32], id: u32) -> bool {
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn special_kernel(
-    voxel_a: &mut [u32],
+    voxel_b: &mut [u32],
+    defaults: &[u32],
     table: &[u32],
     aux_ctype: &mut [u32],
     aux_tmp: &mut [i32],
@@ -174,7 +196,7 @@ fn special_kernel(
     let y = ((brick >> 10u32) & 31u32) * BRICK + UNIT_POS_Y;
     let z = ((brick >> 5u32) & 31u32) * BRICK + UNIT_POS_Z;
     let index = (y << 16u32) | (z << 8u32) | x;
-    let word = voxel_a[index as usize];
+    let word = voxel_b[index as usize];
     let ty = word & C_TY_MASK;
     let xi = x as i32;
     let yi = y as i32;
@@ -204,7 +226,7 @@ fn special_kernel(
                 for dz in -1i32..=1i32 {
                     let ni = world_index(xi + dx, yi + dy, zi + dz);
                     if ni != C_NONE && latch == 0u32 {
-                        let nty = voxel_a[ni as usize] & C_TY_MASK;
+                        let nty = voxel_b[ni as usize] & C_TY_MASK;
                         if nty != 0u32 && nty != C_PT_GBMB && nty != C_PT_CLNE && nty != C_PT_BOMB {
                             latch = 1u32;
                         }
@@ -213,7 +235,7 @@ fn special_kernel(
             }
         }
         if latch != 0u32 {
-            voxel_a[index as usize] = pack_word(C_PT_GBMB, self_temp, 60u32);
+            voxel_b[index as usize] = pack_word(C_PT_GBMB, self_temp, 60u32);
         }
     }
 
@@ -221,7 +243,7 @@ fn special_kernel(
     if ty == C_PT_GPMP {
         if life != 10u32 {
             if life > 0u32 {
-                voxel_a[index as usize] = pack_word(C_PT_GPMP, self_temp, life - 1u32);
+                voxel_b[index as usize] = pack_word(C_PT_GPMP, self_temp, life - 1u32);
             }
         } else {
             let temp = clampf(
@@ -235,7 +257,7 @@ fn special_kernel(
                     for dz in -2i32..=2i32 {
                         let ni = world_index(xi + dx, yi + dy, zi + dz);
                         if ni != C_NONE {
-                            let nword = voxel_a[ni as usize];
+                            let nword = voxel_b[ni as usize];
                             if (nword & C_TY_MASK) == C_PT_GPMP {
                                 let nlife = (nword >> C_LIFE_SHIFT) & C_LIFE_MASK;
                                 if nlife < 10u32 && nlife > 0u32 {
@@ -258,7 +280,7 @@ fn special_kernel(
                     }
                 }
             }
-            voxel_a[index as usize] = pack_word(C_PT_GPMP, temp, next_life);
+            voxel_b[index as usize] = pack_word(C_PT_GPMP, temp, next_life);
         }
     }
 
@@ -274,7 +296,7 @@ fn special_kernel(
                     if faces == 2u32 {
                         let ni = world_index(xi + ox, yi + oy, zi + oz);
                         if ni != C_NONE {
-                            let nty = voxel_a[ni as usize] & C_TY_MASK;
+                            let nty = voxel_b[ni as usize] & C_TY_MASK;
                             if nty != 0u32 && nty != C_PT_VOID {
                                 push_mutation(
                                     mutation_queue,
@@ -305,7 +327,7 @@ fn special_kernel(
                     for dz in -1i32..=1i32 {
                         let ni = world_index(xi + dx, yi + dy, zi + dz);
                         if ni != C_NONE {
-                            let nword = voxel_a[ni as usize];
+                            let nword = voxel_b[ni as usize];
                             let nty = nword & C_TY_MASK;
                             if is_known(table, nty) && nty != C_PT_CLNE {
                                 aux_ctype[index as usize] = nty;
@@ -327,7 +349,8 @@ fn special_kernel(
             rng = hash_u32(rng);
             let ni = world_index(xi + ox, yi + oy, zi + oz);
             if ni != C_NONE {
-                let mut spawn_ctype = seed_u32(ctype, 0u32);
+                let (spawn_word, ct, tmp, tmp2, tmp3) = create_part(defaults, ctype, ni, tick);
+                let mut spawn_ctype = seed_u32(ctype, ct);
                 if ctype == C_PT_LAVA {
                     let tmp = aux_tmp[index as usize];
                     let tmp_id = tmp as u32;
@@ -344,11 +367,11 @@ fn special_kernel(
                     mutation_count,
                     ni,
                     MODE_CREATE,
-                    pack_word(ctype, DEFAULT_TEMP_K, 0u32),
+                    spawn_word,
                     spawn_ctype,
-                    0i32,
-                    0i32,
-                    0i32,
+                    tmp,
+                    tmp2,
+                    tmp3,
                 );
             }
         }
@@ -364,7 +387,7 @@ fn special_kernel(
         rng = hash_u32(rng);
         let ni = world_index(xi + ox, yi + oy, zi + oz);
         if ni != C_NONE {
-            let nword = voxel_a[ni as usize];
+            let nword = voxel_b[ni as usize];
             let nty = nword & C_TY_MASK;
             if nty != 0u32 && nty != C_PT_DEST && nty != C_PT_CLNE {
                 let mut next_life = seed_u32(life, life);
@@ -386,8 +409,8 @@ fn special_kernel(
                             pack_word(C_PT_NEUT, MAX_TEMP_K, between(rng, 480u32, 959u32)),
                             0u32,
                             0i32,
-                            (hash_u32(rng) % 6u32) as i32,
-                            1i32,
+                            launch_velocity(C_PT_NEUT, hash_u32(rng)),
+                            between(rng, 480u32, 959u32) as i32,
                         );
                         pv_add(pv, x, y, z, 10.0f32);
                         if next_life >= 4u32 {
@@ -430,7 +453,7 @@ fn special_kernel(
                         aux_tmp3[ni as usize],
                     );
                 }
-                voxel_a[index as usize] = pack_word(C_PT_DEST, MAX_TEMP_K, next_life);
+                voxel_b[index as usize] = pack_word(C_PT_DEST, MAX_TEMP_K, next_life);
                 let pressure = pv_at(pv, x, y, z);
                 let target = clampf(pressure + 80.0f32, -MAX_PRESSURE, MAX_PRESSURE);
                 let delta = target - pressure;
@@ -449,7 +472,7 @@ fn special_kernel(
                     if (dx != 0i32 || dy != 0i32 || dz != 0i32) && dead == 0u32 {
                         let ni = world_index(xi + dx, yi + dy, zi + dz);
                         if ni != C_NONE {
-                            let nword = voxel_a[ni as usize];
+                            let nword = voxel_b[ni as usize];
                             let nty = nword & C_TY_MASK;
                             if nty != 0u32
                                 && nty != C_PT_AMTR
@@ -471,8 +494,8 @@ fn special_kernel(
                                             pack_word(C_PT_PHOT, temp_of(nword), PHOT_LIFE),
                                             PHOT_WAVELENGTH,
                                             0i32,
-                                            (hash_u32(nseed) % 6u32) as i32,
-                                            1i32,
+                                            launch_velocity(C_PT_PHOT, hash_u32(nseed)),
+                                            PHOT_LIFE as i32,
                                         );
                                     } else {
                                         push_mutation(
@@ -496,13 +519,13 @@ fn special_kernel(
             }
         }
         if dead != 0u32 {
-            voxel_a[index as usize] = 0u32;
+            voxel_b[index as usize] = 0u32;
             aux_ctype[index as usize] = 0u32;
             aux_tmp[index as usize] = 0i32;
             aux_tmp2[index as usize] = 0i32;
             aux_tmp3[index as usize] = 0i32;
         } else if amtr_life != life {
-            voxel_a[index as usize] = pack_word(C_PT_AMTR, self_temp, amtr_life);
+            voxel_b[index as usize] = pack_word(C_PT_AMTR, self_temp, amtr_life);
         }
     }
 
@@ -528,7 +551,7 @@ fn special_kernel(
                     if dx != 0i32 || dy != 0i32 || dz != 0i32 {
                         let ni = world_index(xi + dx, yi + dy, zi + dz);
                         if ni != C_NONE {
-                            let nword = voxel_a[ni as usize];
+                            let nword = voxel_b[ni as usize];
                             let nty = nword & C_TY_MASK;
                             if nty == C_PT_WARP {
                                 if aux_tmp2[ni as usize] > 2000i32 && chance(rng, 1u32, 100u32) {
@@ -548,6 +571,7 @@ fn special_kernel(
                                 && exot_life > 1337i32
                                 && become_ty == 0u32
                                 && nty != 0u32
+                                && !is_energy(nty) // EXOT.cpp scans pmap, excluding the photons layer.
                                 && nty != C_PT_EXOT
                                 && nty != C_PT_BREC
                                 && nty != C_PT_CLNE
@@ -565,11 +589,12 @@ fn special_kernel(
             }
         }
         if become_ty != 0u32 {
-            voxel_a[index as usize] = pack_word(become_ty, DEFAULT_TEMP_K, 0u32);
-            aux_ctype[index as usize] = 0u32;
-            aux_tmp[index as usize] = 0i32;
-            aux_tmp2[index as usize] = 0i32;
-            aux_tmp3[index as usize] = 0i32;
+            let (new_word, ct, t, t2, t3) = create_part(defaults, become_ty, index, tick);
+            voxel_b[index as usize] = new_word;
+            aux_ctype[index as usize] = ct;
+            aux_tmp[index as usize] = t;
+            aux_tmp2[index as usize] = t2;
+            aux_tmp3[index as usize] = t3;
         } else {
             let mut converted = seed_u32(index, 0u32);
             tmp -= 1i32;
@@ -590,7 +615,7 @@ fn special_kernel(
                 if exot_life < 1001i32 {
                     // `EXOT -> WARP` (`part_change_type`, so life and ctype
                     // survive the change).
-                    voxel_a[index as usize] = pack_word(C_PT_WARP, self_temp, exot_life as u32);
+                    voxel_b[index as usize] = pack_word(C_PT_WARP, self_temp, exot_life as u32);
                     converted = 1u32;
                 }
             } else if exot_life < 1001i32 {
@@ -599,7 +624,7 @@ fn special_kernel(
             let pressure = pv_at(pv, x, y, z);
             if converted == 0u32 && pressure > 200.0f32 && self_temp > 9000.0f32 && tmp2 > 200i32 {
                 tmp2 = 6000i32;
-                voxel_a[index as usize] = pack_word(C_PT_WARP, self_temp, exot_life as u32);
+                voxel_b[index as usize] = pack_word(C_PT_WARP, self_temp, exot_life as u32);
                 converted = 1u32;
             }
             if converted == 0u32 && tmp2 > 100i32 {
@@ -613,7 +638,7 @@ fn special_kernel(
                     rng = hash_u32(rng);
                     let ni = world_index(xi + ox, yi + oy, zi + oz);
                     if ni != C_NONE {
-                        let nty = voxel_a[ni as usize] & C_TY_MASK;
+                        let nty = voxel_b[ni as usize] & C_TY_MASK;
                         if nty == C_PT_EXOT {
                             let other = aux_tmp2[ni as usize];
                             if tmp2 > other && other >= 0i32 {
@@ -633,7 +658,7 @@ fn special_kernel(
                 tmp -= 1i32;
             }
             if converted == 0u32 {
-                voxel_a[index as usize] = pack_word(C_PT_EXOT, self_temp, exot_life as u32);
+                voxel_b[index as usize] = pack_word(C_PT_EXOT, self_temp, exot_life as u32);
                 aux_tmp[index as usize] = tmp;
                 aux_tmp2[index as usize] = tmp2;
                 // The word keeps the saturated 8-bit copy for generic readers;
@@ -726,14 +751,21 @@ fn special_kernel(
                         pack_word(kind, HALF_MAX_TEMP_K, spawn_life),
                         spawn_ctype,
                         0i32,
-                        (hash_u32(kind_seed) % 6u32) as i32,
-                        1i32,
+                        // SING.cpp: uniform angle and speed in [0,5).
+                        velocity(
+                            kind_seed,
+                            (hash_u32(kind_seed) >> 8u32) as f32
+                                * (2.0f32 * PI_F32 / 16777216.0f32),
+                            (hash_u32(hash_u32(kind_seed)) >> 8u32) as f32
+                                * (5.0f32 / 16777216.0f32),
+                        ),
+                        spawn_life as i32,
                     );
                     spawned += 1u32;
                 }
                 tries += 1u32;
             }
-            voxel_a[index as usize] = 0u32;
+            voxel_b[index as usize] = 0u32;
             aux_ctype[index as usize] = 0u32;
             aux_tmp[index as usize] = 0i32;
             aux_tmp2[index as usize] = 0i32;
@@ -748,7 +780,7 @@ fn special_kernel(
                         if (dx != 0i32 || dy != 0i32 || dz != 0i32) && chance(rng, 1u32, 3u32) {
                             let ni = world_index(xi + dx, yi + dy, zi + dz);
                             if ni != C_NONE {
-                                let nword = voxel_a[ni as usize];
+                                let nword = voxel_b[ni as usize];
                                 let nty = nword & C_TY_MASK;
                                 if nty != 0u32 {
                                     let nlife = (nword >> C_LIFE_SHIFT) & C_LIFE_MASK;
@@ -796,7 +828,7 @@ fn special_kernel(
                     }
                 }
             }
-            voxel_a[index as usize] = pack_word(C_PT_SING, sing_temp, sing_life);
+            voxel_b[index as usize] = pack_word(C_PT_SING, sing_temp, sing_life);
             aux_tmp[index as usize] = sing_tmp;
         }
     }
@@ -831,7 +863,7 @@ fn special_kernel(
             rng = hash_u32(rng);
             let ni = world_index(xi + ox, yi + oy, zi + oz);
             if ni != C_NONE {
-                let nword = voxel_a[ni as usize];
+                let nword = voxel_b[ni as usize];
                 let nty = nword & C_TY_MASK;
                 if nty != 0u32 && nty != C_PT_WARP && nty != C_PT_CLNE {
                     // Exchange the two voxel words and their auxiliary fields.
@@ -864,7 +896,7 @@ fn special_kernel(
             trade += 1u32;
         }
         if swapped != 0u32 || wrote != 0u32 {
-            voxel_a[index as usize] = pack_word(C_PT_WARP, warp_temp, warp_life);
+            voxel_b[index as usize] = pack_word(C_PT_WARP, warp_temp, warp_life);
         }
     }
 }
@@ -877,7 +909,8 @@ pub(crate) fn apply(engine: &Voxel3dEngine) {
             &engine.client,
             CubeCount::Dynamic(bufs.sim_count.clone().binding()),
             CubeDim::new_3d(CUBE_DIM, CUBE_DIM, CUBE_DIM),
-            BufferArg::from_raw_parts(bufs.voxel_a.clone(), tpt_core::voxel3d::VOXEL_COUNT),
+            BufferArg::from_raw_parts(bufs.voxel_b.clone(), tpt_core::voxel3d::VOXEL_COUNT),
+            BufferArg::from_raw_parts(engine.elements.defaults.clone(), CREATE_STRIDE * 256),
             BufferArg::from_raw_parts(engine.elements.table.clone(), C_ELEM_WORDS * 256),
             BufferArg::from_raw_parts(bufs.aux_ctype.clone(), tpt_core::voxel3d::VOXEL_COUNT),
             BufferArg::from_raw_parts(bufs.aux_tmp.clone(), tpt_core::voxel3d::VOXEL_COUNT),

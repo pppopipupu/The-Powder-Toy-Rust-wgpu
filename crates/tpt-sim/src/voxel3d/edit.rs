@@ -38,6 +38,60 @@ use super::step::{
     brick_bit, brick_of_index, clampf, fabsf, hash_u32, mark_brick_bits, mark_leaf_coarse,
     mix_index, seed_f32, seed_u32,
 };
+use super::step::{C_PT_GRVT, C_PT_NEUT, C_PT_SING, C_PT_WARP, energy};
+
+/// Simulation.cpp::create_part invokes the same Create hook for a brush,
+/// CLNE.cpp and EXOT.cpp. The hook's upper bits carry the simulation tick.
+#[cube]
+pub(crate) fn create_fields(
+    index: u32,
+    new_word: u32,
+    new_tmp2: i32,
+    new_tmp3: i32,
+    hook: u32,
+) -> (u32, u32, u32) {
+    let mut word = seed_u32(new_word, new_word);
+    // TPT calls the element's `Create` hook for every new particle, so a
+    // brush stroke of FIRE/PLSM/LAVA rolls a per-voxel life instead of
+    // stamping one value (`create_part` -> `elements[t].Create`).
+    let ty = new_word & C_TY_MASK;
+    let seed = hash_u32(mix_index(index, HOOK_SALT) ^ hook ^ ty);
+    let mut tmp2 = seed_u32(index, new_tmp2 as u32);
+    let mut tmp3 = seed_u32(index, new_tmp3 as u32);
+    // SING.cpp::create, WARP.cpp::create and GRVT.cpp::create.
+    // The high bits of the hook carry the paint tick.
+    if ty == C_PT_SING || ty == C_PT_WARP || energy::is_energy(ty) {
+        let mut life = seed_u32(seed, 680u32);
+        if ty == C_PT_SING {
+            life = 60u32 + seed % 50u32;
+        } else if ty == C_PT_WARP {
+            life = 70u32 + seed % 95u32;
+        } else if ty == C_PT_GRVT {
+            life = 250u32 + seed % 200u32;
+        } else if ty == C_PT_NEUT {
+            life = 480u32 + seed % 480u32;
+        }
+        if energy::is_energy(ty) {
+            tmp2 = energy::launch_velocity(ty, hash_u32(seed)) as u32;
+            tmp3 = life;
+            if life > 255u32 {
+                life = 255u32;
+            }
+        }
+        word = (word & 0x00FF_FFFFu32) | (life << 24u32);
+    } else if (hook & 255u32) == 1u32 {
+        let roll = seed % 50u32;
+        word = (word & 0x00FF_FFFFu32) | ((120u32 + roll) << 24u32);
+    } else if (hook & 255u32) == 2u32 {
+        let roll = seed % 150u32;
+        word = (word & 0x00FF_FFFFu32) | ((50u32 + roll) << 24u32);
+    } else if (hook & 255u32) == 3u32 {
+        let roll = seed % 120u32;
+        word = (word & 0x00FF_FFFFu32) | ((240u32 + roll) << 24u32);
+    }
+
+    (word, tmp2, tmp3)
+}
 
 /// Salt for the per-voxel `Create`-hook life roll.
 const HOOK_SALT: u32 = 0x9E37_79B1u32;
@@ -158,25 +212,12 @@ fn write_brush_voxel(
                 }
             }
         } else {
-            let mut word = seed_u32(new_word, new_word);
-            // TPT calls the element's `Create` hook for every new particle, so a
-            // brush stroke of FIRE/PLSM/LAVA rolls a per-voxel life instead of
-            // stamping one value (`create_part` -> `elements[t].Create`).
-            if hook == 1u32 {
-                let roll = hash_u32(mix_index(index, HOOK_SALT) ^ 1u32) % 50u32;
-                word = (word & 0x00FF_FFFFu32) | ((120u32 + roll) << 24u32);
-            } else if hook == 2u32 {
-                let roll = hash_u32(mix_index(index, HOOK_SALT) ^ 2u32) % 150u32;
-                word = (word & 0x00FF_FFFFu32) | ((50u32 + roll) << 24u32);
-            } else if hook == 3u32 {
-                let roll = hash_u32(mix_index(index, HOOK_SALT) ^ 3u32) % 120u32;
-                word = (word & 0x00FF_FFFFu32) | ((240u32 + roll) << 24u32);
-            }
+            let (word, tmp2, tmp3) = create_fields(index, new_word, new_tmp2, new_tmp3, hook);
             voxel_a[index as usize] = word;
             aux_ctype[index as usize] = new_ctype;
             aux_tmp[index as usize] = new_tmp;
-            aux_tmp2[index as usize] = new_tmp2;
-            aux_tmp3[index as usize] = new_tmp3;
+            aux_tmp2[index as usize] = tmp2 as i32;
+            aux_tmp3[index as usize] = tmp3 as i32;
             mark_leaf_coarse(leaf_masks, coarse_masks, index);
             mark_brick_bits(brick_occupied, dirty_bricks, brick_of_index(index));
         }

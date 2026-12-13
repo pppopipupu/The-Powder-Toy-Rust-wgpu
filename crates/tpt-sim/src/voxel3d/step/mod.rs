@@ -26,11 +26,13 @@
 pub mod active;
 pub mod blast;
 pub mod electric;
+pub mod energy;
 pub mod life;
 pub mod mask;
 pub mod movement;
 pub mod radioactive;
 pub mod reaction;
+mod reflection;
 pub mod special;
 
 use cubecl::prelude::*;
